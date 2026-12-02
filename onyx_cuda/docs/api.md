@@ -35,10 +35,24 @@ JSON Schema constraints; these combinations return HTTP 422.
 
 JSON Schema support is a checked subset: `type` (a name or a list of names),
 `properties`, `required`, boolean `additionalProperties`, `items`, `enum`,
-`pattern`, `minLength`/`maxLength`, and `minItems`/`maxItems`, plus the
-annotations `title`, `description`, `default`, `examples`, and `$comment`. Other
-keywords, such as `$ref`, `oneOf`, `format`, or `minimum`, are rejected rather
-than ignored. Generated objects contain only declared properties, however
+`const`, `anyOf`, `$ref`, `pattern`, `minLength`/`maxLength`, and
+`minItems`/`maxItems`, plus the annotations `title`, `description`, `default`,
+`examples`, and `$comment`. Other keywords, such as `oneOf`, `format`, or
+`minimum`, are rejected rather than ignored.
+
+- **`$ref`** must name a definition at the top of the schema, as
+  `#/$defs/<name>` or `#/definitions/<name>`. A definition that contains itself
+  is rejected, as is a schema whose references expand to more than 10,000
+  schemas and enum values or nest more than 127 levels deep.
+- **`anyOf`** branches must differ in the first character of their values, such
+  as a string or null, or an object or a list. Two branches that both allow
+  strings, two that both allow objects, or two that both allow lists are
+  rejected. Fixed values (`enum` or `const`) may share a first character with
+  each other, but not with another kind of branch. Number branches may overlap.
+- **`$ref` and `anyOf`** can stand beside annotations, but not beside other
+  keywords.
+
+Generated objects contain only declared properties, however
 `additionalProperties` is set. A schema `pattern` matches anywhere in the
 string, as JSON Schema specifies, while a `regex` constraint must match the
 whole output. A `regex` uses Rust regex syntax, in which `\d` and `\w` also

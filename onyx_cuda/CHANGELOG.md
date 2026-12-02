@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Features
+
+- JSON Schemas now accept `$ref` to definitions in `$defs` or `definitions`,
+  `const`, and `anyOf` whose branches start with different characters. Pydantic
+  models with nested models, optional fields, enums, and single-value literals
+  previously returned HTTP 400. Recursive definitions, and branches that could
+  start the same way, still do. `docs/api.md` lists the rules.
+
 ### Fixes
 
 - A schema type list that names `integer` before `number`, such as

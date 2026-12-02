@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::constraint::{ConstraintEngine, ConstraintError, ScanKey};
-use crate::schema::{PropertyBlueprint, SchemaBlueprint, SchemaType};
+use crate::schema::{resolve_schema, PropertyBlueprint, SchemaBlueprint, SchemaType};
 use crate::regex_engine::StringPattern;
 
 /// syntax state within an object scope
@@ -617,6 +617,7 @@ impl JsonEngine {
         let schema: Value = serde_json::from_str(schema_str).map_err(|e| {
             ConstraintError::CompilationError(format!("Invalid JSON schema: {}", e))
         })?;
+        let schema = resolve_schema(&schema)?;
 
         let root_blueprint = Arc::new(SchemaBlueprint::from_value(&schema)?);
         let root_value_blueprint = Arc::new(PropertyBlueprint::from_value("_root", &schema));
@@ -688,6 +689,13 @@ impl JsonEngine {
     ) -> bool {
         // priority: check for enum values first
         if let Some(bp) = item_bp {
+            // anyOf branches start differently, so the first that fits is the only choice
+            if !bp.any_of.is_empty() {
+                return bp
+                    .any_of
+                    .iter()
+                    .any(|branch| Self::push_value_scope(stack, &Some(Arc::clone(branch)), byte));
+            }
             if let Some(ref enum_vals) = bp.enum_values {
                 // filter candidates that start with this byte
                 let matching: Vec<Vec<u8>> = enum_vals
@@ -712,28 +720,6 @@ impl JsonEngine {
             .as_ref()
             .map(|bp| bp.schema_types.clone())
             .unwrap_or_else(|| vec![SchemaType::Any]);
-
-        // helper function: check if a byte matches a type
-        fn byte_matches_type(byte: u8, schema_type: &SchemaType) -> bool {
-            match schema_type {
-                SchemaType::String => byte == b'"',
-                SchemaType::Number | SchemaType::Integer => byte.is_ascii_digit() || byte == b'-',
-                SchemaType::Boolean => byte == b't' || byte == b'f',
-                SchemaType::Null => byte == b'n',
-                SchemaType::Object => byte == b'{',
-                SchemaType::Array => byte == b'[',
-                SchemaType::Any => {
-                    byte == b'"'
-                        || byte.is_ascii_digit()
-                        || byte == b'-'
-                        || byte == b't'
-                        || byte == b'f'
-                        || byte == b'n'
-                        || byte == b'{'
-                        || byte == b'['
-                }
-            }
-        }
 
         // helper function: push a scope for a specific type
         fn push_scope_for_type(
@@ -896,7 +882,7 @@ impl JsonEngine {
 
         // find which types match this byte
         for schema_type in &schema_types {
-            if byte_matches_type(byte, schema_type) {
+            if schema_type.can_start(byte) {
                 // a digit opens one number, which keeps the fraction and
                 // exponent "number" allows even when "integer" is listed first
                 let schema_type = if *schema_type == SchemaType::Integer
@@ -1490,6 +1476,10 @@ mod tests {
             (
                 r#"{"type":"object","properties":{"a":{"type":"array","items":{"enum":[1,10]},"minItems":2}},"required":["a"]}"#,
                 "{\"a\":[1,10]}",
+            ),
+            (
+                r##"{"type":"object","properties":{"a":{"anyOf":[{"$ref":"#/$defs/list"},{"type":"integer"},{"type":"number"},{"const":"é"},{"const":null}]}},"$defs":{"list":{"type":"array","items":{"const":10}}}}"##,
+                "{\"a\":1.5}",
             ),
         ] {
             let mut engine = JsonEngine::new(vocabulary.clone(), schema).unwrap();

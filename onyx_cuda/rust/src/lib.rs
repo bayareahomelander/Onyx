@@ -9,18 +9,22 @@ mod regex_engine;
 mod schema;
 use grammar::GrammarConstraint;
 
-#[pyfunction]
-fn validate_json_schema(schema: &str) -> PyResult<()> {
+/// Parse, resolve, and validate a schema.
+fn parse_schema(schema: &str) -> PyResult<serde_json::Value> {
     let value = serde_json::from_str(schema)
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
-    schema::validate_schema(&value, "$")
+    schema::prepare_schema(&value)
         .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
 
 #[pyfunction]
+fn validate_json_schema(schema: &str) -> PyResult<()> {
+    parse_schema(schema).map(drop)
+}
+
+#[pyfunction]
 fn validate_json_output(schema: &str, output: &str) -> PyResult<String> {
-    validate_json_schema(schema)?;
-    let schema = serde_json::from_str(schema).expect("validated schema JSON");
+    let schema = parse_schema(schema)?;
     let value = serde_json::from_str(output).map_err(|error| {
         pyo3::exceptions::PyValueError::new_err(format!(
             "JSON generation did not produce a complete valid document: {error}"

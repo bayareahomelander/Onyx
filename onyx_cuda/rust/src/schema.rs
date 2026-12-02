@@ -3,7 +3,7 @@
 //! this module parses raw JSON schema definitions and extracts
 //! the structural information needed for constraint enforcement.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -12,6 +12,155 @@ use crate::regex_engine::StringPattern;
 
 fn invalid(path: &str, message: impl std::fmt::Display) -> ConstraintError {
     ConstraintError::CompilationError(format!("JSON schema {path}: {message}"))
+}
+
+/// Keywords that describe a value without constraining it.
+const ANNOTATIONS: [&str; 5] = ["title", "description", "default", "examples", "$comment"];
+
+/// serde_json parses documents up to this deep, so a deeper schema could
+/// require output that cannot be validated. JSON text holding a schema without
+/// references never reaches it.
+const MAX_SCHEMA_DEPTH: usize = 127;
+
+/// Schema nodes and enum values that references may expand to. Definitions that
+/// refer to each other repeatedly can otherwise grow exponentially.
+const MAX_REFERENCED_NODES: usize = 10_000;
+
+fn is_annotation(key: &str) -> bool {
+    ANNOTATIONS.contains(&key)
+}
+
+/// Rewrite a schema without references: each `$ref` becomes the definition it
+/// names, and each `const` a one-value `enum`. Annotations are dropped; every
+/// other keyword is kept for `validate_schema` to check.
+pub fn resolve_schema(schema: &Value) -> Result<Value, ConstraintError> {
+    for key in ["$defs", "definitions"] {
+        if schema.get(key).is_some_and(|value| !value.is_object()) {
+            return Err(invalid("$", format!("{key} must be an object")));
+        }
+    }
+    let mut resolver = Resolver {
+        root: schema,
+        active: Vec::new(),
+        referenced_nodes: 0,
+    };
+    resolver.resolve(schema, "$", 0)
+}
+
+/// Resolve and validate a schema, returning the resolved form.
+pub fn prepare_schema(schema: &Value) -> Result<Value, ConstraintError> {
+    let schema = resolve_schema(schema)?;
+    validate_schema(&schema, "$")?;
+    Ok(schema)
+}
+
+struct Resolver<'a> {
+    root: &'a Value,
+    /// References being expanded; meeting one again means it is recursive.
+    active: Vec<&'a str>,
+    referenced_nodes: usize,
+}
+
+impl<'a> Resolver<'a> {
+    fn resolve(
+        &mut self,
+        schema: &'a Value,
+        path: &str,
+        depth: usize,
+    ) -> Result<Value, ConstraintError> {
+        // validate_schema reports a schema that is not an object.
+        let Some(object) = schema.as_object() else {
+            return Ok(schema.clone());
+        };
+        if depth >= MAX_SCHEMA_DEPTH {
+            return Err(invalid(path, "schema is nested too deeply"));
+        }
+        if !self.active.is_empty() {
+            let values = object.get("enum").and_then(Value::as_array);
+            self.referenced_nodes += 1 + values.map_or(0, Vec::len);
+            if self.referenced_nodes > MAX_REFERENCED_NODES {
+                return Err(invalid(path, "references expand to too many schemas"));
+            }
+        }
+        let is_ignored = |key: &str| {
+            is_annotation(key) || (depth == 0 && matches!(key, "$defs" | "definitions"))
+        };
+
+        if let Some(reference) = object.get("$ref") {
+            let reference = reference
+                .as_str()
+                .ok_or_else(|| invalid(path, "$ref must be a string"))?;
+            if let Some(key) = object.keys().find(|&key| key != "$ref" && !is_ignored(key)) {
+                return Err(invalid(path, format!("$ref cannot be combined with '{key}'")));
+            }
+            let target = self.definition(reference, path)?;
+            if self.active.contains(&reference) {
+                return Err(invalid(path, format!("recursive $ref '{reference}' is unsupported")));
+            }
+            self.active.push(reference);
+            let resolved = self.resolve(target, path, depth + 1);
+            self.active.pop();
+            return resolved;
+        }
+
+        let mut resolved = Map::new();
+        for (key, value) in object {
+            let value = match (key.as_str(), value) {
+                (key, _) if key == "const" || is_ignored(key) => continue,
+                ("properties", Value::Object(children)) => {
+                    let mut properties = Map::new();
+                    for (name, child) in children {
+                        let path = format!("{path}.properties[{name:?}]");
+                        properties.insert(name.clone(), self.resolve(child, &path, depth + 1)?);
+                    }
+                    Value::Object(properties)
+                }
+                ("items", items) => self.resolve(items, &format!("{path}.items"), depth + 1)?,
+                ("anyOf", Value::Array(branches)) => {
+                    let mut alternatives = Vec::with_capacity(branches.len());
+                    for (index, branch) in branches.iter().enumerate() {
+                        let path = format!("{path}.anyOf[{index}]");
+                        alternatives.push(self.resolve(branch, &path, depth + 1)?);
+                    }
+                    Value::Array(alternatives)
+                }
+                _ => value.clone(),
+            };
+            resolved.insert(key.clone(), value);
+        }
+        if let Some(constant) = object.get("const") {
+            let listed = match object.get("enum") {
+                None => true,
+                Some(values) => values.as_array().is_some_and(|v| v.contains(constant)),
+            };
+            if !listed {
+                return Err(invalid(path, "const is not one of the enum values"));
+            }
+            resolved.insert("enum".into(), Value::Array(vec![constant.clone()]));
+        }
+        Ok(Value::Object(resolved))
+    }
+
+    /// The definition named by a `#/$defs/<name>` or `#/definitions/<name>`.
+    fn definition(&self, reference: &str, path: &str) -> Result<&'a Value, ConstraintError> {
+        ["$defs", "definitions"]
+            .into_iter()
+            .find_map(|key| {
+                let name = reference.strip_prefix(&format!("#/{key}/"))?;
+                // A further '/' points inside a definition, and '%' is URI encoding.
+                if name.contains(['/', '%']) {
+                    return None;
+                }
+                let name = name.replace("~1", "/").replace("~0", "~");
+                self.root.get(key)?.get(name)
+            })
+            .ok_or_else(|| {
+                invalid(
+                    path,
+                    format!("$ref '{reference}' does not name a definition in $defs or definitions"),
+                )
+            })
+    }
 }
 
 /// Restrict patterns to a portable subset, with JSON Schema's search semantics.
@@ -105,14 +254,27 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
                 | "maxLength"
                 | "minItems"
                 | "maxItems"
-                | "title"
-                | "description"
-                | "default"
-                | "examples"
-                | "$comment"
-        ) {
+                | "anyOf"
+        ) && !is_annotation(key)
+        {
             return Err(invalid(path, format!("unsupported keyword '{key}'")));
         }
+    }
+    if let Some(branches) = schema.get("anyOf") {
+        if let Some(key) = object
+            .keys()
+            .find(|&key| key != "anyOf" && !is_annotation(key))
+        {
+            return Err(invalid(path, format!("anyOf cannot be combined with '{key}'")));
+        }
+        let branches = branches
+            .as_array()
+            .filter(|branches| !branches.is_empty())
+            .ok_or_else(|| invalid(path, "anyOf must be a nonempty array"))?;
+        for (index, branch) in branches.iter().enumerate() {
+            validate_schema(branch, &format!("{path}.anyOf[{index}]"))?;
+        }
+        return check_alternatives(schema, path);
     }
     if let Some(value) = schema.get("type") {
         let types: Vec<&Value> = match value {
@@ -251,6 +413,62 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
     Ok(())
 }
 
+/// The branches of an `anyOf`, flattening an `anyOf` that is itself a branch.
+fn alternatives(schema: &Value) -> Vec<&Value> {
+    match schema.get("anyOf").and_then(Value::as_array) {
+        Some(branches) => branches.iter().flat_map(alternatives).collect(),
+        None => vec![schema],
+    }
+}
+
+/// The parser follows one branch, chosen by a value's first byte, so no byte may
+/// start values of two branches that need different rules from there on. Enum
+/// branches are parsed as one, and numbers and literals carry no rules.
+fn check_alternatives(schema: &Value, path: &str) -> Result<(), ConstraintError> {
+    let (enums, typed): (Vec<&Value>, Vec<&Value>) = alternatives(schema)
+        .into_iter()
+        .partition(|branch| branch.get("enum").is_some());
+    let enum_bytes: HashSet<u8> = enums
+        .iter()
+        .flat_map(|branch| enum_candidates(branch))
+        .filter_map(|value| value.first().copied())
+        .collect();
+    let typed: Vec<Vec<SchemaType>> = typed
+        .into_iter()
+        .map(SchemaType::types_from_value)
+        .collect();
+    for byte in 0..=u8::MAX {
+        let count = typed
+            .iter()
+            .filter(|types| types.iter().any(|kind| kind.can_start(byte)))
+            .count();
+        if (count > 0 && enum_bytes.contains(&byte))
+            || (count > 1 && matches!(byte, b'"' | b'{' | b'['))
+        {
+            return Err(invalid(
+                path,
+                format!(
+                    "anyOf branches must differ in their first character, but more than one can start with '{}'",
+                    byte as char
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The serialized enum values that satisfy the enum's sibling constraints.
+fn enum_candidates(schema: &Value) -> Vec<Vec<u8>> {
+    schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|value| value_matches_schema(value, schema))
+        .filter_map(|value| serde_json::to_vec(value).ok())
+        .collect()
+}
+
 fn is_integer(value: &Value) -> bool {
     let Value::Number(number) = value else {
         return false;
@@ -282,6 +500,11 @@ fn is_integer(value: &Value) -> bool {
 
 /// Used for intersecting enums with their sibling constraints and checking completion.
 pub fn value_matches_schema(value: &Value, schema: &Value) -> bool {
+    if let Some(branches) = schema.get("anyOf").and_then(Value::as_array) {
+        return branches
+            .iter()
+            .any(|branch| value_matches_schema(value, branch));
+    }
     let types = SchemaType::types_from_value(schema);
     if !types.iter().any(|kind| match kind {
         SchemaType::Any => true,
@@ -396,6 +619,22 @@ impl SchemaType {
         }
     }
 
+    /// whether a value of this type can start with this byte
+    pub fn can_start(&self, byte: u8) -> bool {
+        match self {
+            SchemaType::String => byte == b'"',
+            SchemaType::Number | SchemaType::Integer => byte.is_ascii_digit() || byte == b'-',
+            SchemaType::Boolean => byte == b't' || byte == b'f',
+            SchemaType::Null => byte == b'n',
+            SchemaType::Object => byte == b'{',
+            SchemaType::Array => byte == b'[',
+            SchemaType::Any => {
+                byte.is_ascii_digit()
+                    || matches!(byte, b'"' | b'-' | b't' | b'f' | b'n' | b'{' | b'[')
+            }
+        }
+    }
+
     /// parse a single schema type from a JSON value (legacy)
     pub fn from_value(value: &Value) -> Self {
         match value.get("type").and_then(|v| v.as_str()) {
@@ -420,8 +659,10 @@ impl SchemaType {
 }
 
 /// a parsed property definition from a JSON schema
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PropertyBlueprint {
+    /// for anyOf: the branches, in the order to try them; nothing else applies
+    pub any_of: Vec<Arc<PropertyBlueprint>>,
     /// allowed types (supports union types)
     pub schema_types: Vec<SchemaType>,
     /// for arrays: item schema
@@ -443,8 +684,38 @@ pub struct PropertyBlueprint {
 }
 
 impl PropertyBlueprint {
+    /// create the blueprint of an anyOf that check_alternatives accepted
+    fn from_alternatives(value: &Value) -> Self {
+        let (enums, mut typed): (Vec<&Value>, Vec<&Value>) = alternatives(value)
+            .into_iter()
+            .partition(|branch| branch.get("enum").is_some());
+        // a digit must open the branch that allows fractions, if there is one
+        typed.sort_by_key(|branch| {
+            !SchemaType::types_from_value(branch)
+                .iter()
+                .any(|kind| matches!(kind, SchemaType::Number | SchemaType::Any))
+        });
+        let mut any_of: Vec<Arc<PropertyBlueprint>> = typed
+            .into_iter()
+            .map(|branch| Arc::new(PropertyBlueprint::from_value("_branch", branch)))
+            .collect();
+        if !enums.is_empty() {
+            any_of.push(Arc::new(PropertyBlueprint {
+                enum_values: Some(enums.into_iter().flat_map(enum_candidates).collect()),
+                ..Default::default()
+            }));
+        }
+        PropertyBlueprint {
+            any_of,
+            ..Default::default()
+        }
+    }
+
     /// create a property blueprint from a JSON schema value
     pub fn from_value(_name: &str, value: &Value) -> Self {
+        if value.get("anyOf").is_some() {
+            return Self::from_alternatives(value);
+        }
         let schema_types = SchemaType::types_from_value(value);
 
         let mut properties = HashMap::new();
@@ -484,12 +755,7 @@ impl PropertyBlueprint {
         };
 
         // parse enum values if present
-        let enum_values = value.get("enum").and_then(|v| v.as_array()).map(|arr| {
-            arr.iter()
-                .filter(|v| value_matches_schema(v, value))
-                .filter_map(|v| serde_json::to_vec(v).ok())
-                .collect()
-        });
+        let enum_values = value.get("enum").map(|_| enum_candidates(value));
 
         // parse string length constraints
         let min_length = value
@@ -531,6 +797,7 @@ impl PropertyBlueprint {
         };
 
         PropertyBlueprint {
+            any_of: Vec::new(),
             schema_types,
             items,
             required: false,

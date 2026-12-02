@@ -571,6 +571,11 @@ mod tests {
             ),
             (r#"{"type":"string","pattern":"^a+b?$"}"#, r#""aaab""#, true),
             (r#"{"enum":["red","green",12]}"#, "12", true),
+            (
+                r##"{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/note"},{"const":"ab"},{"type":"integer"},{"type":"number"},{"type":"null"}]},"$defs":{"note":{"type":"object","properties":{"text":{"anyOf":[{"type":"string","minLength":2},{"type":"null"}]},"kind":{"const":"n"}},"required":["text"]}}}"##,
+                r#"[{"text":"abab","kind":"n"},{"text":null},"ab",12,-2.5,null]"#,
+                true,
+            ),
             (r#"{"type":"array","items":{"type":"number"}}"#, "[1,-2.5,30]", true),
             ("(ab|a)+c?", "abaabc", false),
         ];

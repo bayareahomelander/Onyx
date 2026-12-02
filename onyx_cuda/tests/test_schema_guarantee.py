@@ -347,6 +347,8 @@ CASES = [
     ),
     ({"type": "object", "properties": {'a"b': {"type": "null"}}}, r'{"a\"b":null}', True),
     ({"type": "object", "properties": {"x": {}}}, '{"x":true}', True),
+    ({"anyOf": [{"type": "integer"}, {}]}, "2.5", True),
+    ({"anyOf": [{"type": "integer"}, {}]}, '[1.5,"x"]', True),
     ({"type": "string", "enum": [1, "é", "long"], "maxLength": 1}, '"é"', True),
     ({"type": "string", "enum": [1, "é", "long"], "maxLength": 1}, '"long"', False),
     ({"type": "string", "enum": [1, "é", "long"], "maxLength": 1}, "1", False),
@@ -392,8 +394,42 @@ def test_schema_validity_across_token_boundaries(schema, document, expected, chu
         {"type": "object", "properties": {"age": {"type": "integer", "minimum": 18}}},
         {"type": "array", "items": {"type": "number", "maximum": 10}},
         {"type": "string", "format": "email"},
-        {"anyOf": [{"type": "string"}]},
+        {"anyOf": []},
+        {"anyOf": {"type": "string"}},
+        {"anyOf": [{"type": "string"}, True]},
+        {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 1}]},
+        {"anyOf": [{"type": "string"}], "type": "string"},
+        {"anyOf": [{"type": "string"}], "enum": ["a"]},
+        {"anyOf": [{"type": "string"}], "const": "a"},
+        {"anyOf": [{"type": "string", "maxLength": 1}, {"type": "string", "minLength": 3}]},
+        {"anyOf": [{"type": "object"}, {"type": "object"}]},
+        {"anyOf": [{"type": "array"}, {"anyOf": [{"type": "null"}, {"type": "array"}]}]},
+        {"anyOf": [{"enum": ["a"]}, {"type": "string"}]},
+        {"anyOf": [{"const": 1}, {"type": "number"}]},
+        {"anyOf": [{"type": "string"}, {}]},
+        {"oneOf": [{"type": "string"}, {"type": "null"}]},
+        {"const": 1, "type": "string"},
+        {"const": 1, "enum": [2, 3]},
+        {"const": 1, "enum": []},
+        {"const": "long", "type": "string", "maxLength": 1},
         {"$ref": "https://example.invalid/schema"},
+        {"$ref": "#"},
+        {"$ref": 1},
+        {"$ref": "#/$defs/A"},
+        {"$ref": "#/$defs/B", "$defs": {"A": {"type": "string"}}},
+        {"$ref": "#/$defs/A/properties/x",
+         "$defs": {"A": {"type": "object", "properties": {"x": {"type": "string"}}}}},
+        {"$ref": "#/$defs/A%42", "$defs": {"A%42": {"type": "string"}}},
+        {"$ref": "#/$defs/A", "type": "string", "$defs": {"A": {"type": "string"}}},
+        {"$ref": "#/$defs/A", "$defs": {"A": {"type": "integer", "minimum": 1}}},
+        {"$ref": "#/$defs/A", "$defs": {"A": True}},
+        {"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/A"}}},
+        {"$ref": "#/$defs/A", "$defs": {"A": {"type": "array", "items": {"$ref": "#/$defs/B"}},
+                                        "B": {"anyOf": [{"type": "null"}, {"$ref": "#/$defs/A"}]}}},
+        {"type": "string", "$defs": []},
+        {"type": "array", "items": {"type": "string", "$defs": {}}},
+        {"type": "object", "properties": {"x": {"$ref": "#/$defs/A", "maxLength": 1}},
+         "$defs": {"A": {"type": "string"}}},
         {"type": "typo"},
         {"type": []},
         {"type": ["string", "string"]},
@@ -432,6 +468,209 @@ def test_unsupported_or_malformed_schemas_fail_before_generation(schema):
         _rust.validate_json_schema(raw)
     with pytest.raises(ValueError):
         _rust.GrammarConstraint([b"x"]).compile_json_schema(raw)
+
+
+ADDRESS = {
+    "type": "object",
+    "properties": {"city": {"type": "string"}, "zip": {"type": "string", "pattern": "^[0-9]{2}$"}},
+    "required": ["city"],
+    "additionalProperties": False,
+}
+PERSON = {
+    "type": "object",
+    "properties": {
+        "home": {"$ref": "#/$defs/Address", "description": "Where they live"},
+        "work": {"anyOf": [{"$ref": "#/$defs/Address"}, {"type": "null"}], "default": None},
+        "kind": {"const": "person", "type": "string"},
+    },
+    "required": ["home", "kind"],
+    "additionalProperties": False,
+    "$defs": {"Address": ADDRESS},
+}
+COMPOSED = [
+    # One schema, and JSON values to try against it.
+    (PERSON, [
+        {"home": {"city": "Oslo"}, "kind": "person"},
+        {"home": {"city": "Oslo", "zip": "12"}, "work": None, "kind": "person"},
+        {"kind": "person", "work": {"city": "é", "zip": "34"}, "home": {"city": ""}},
+        {"home": {"city": "Oslo", "zip": "1"}, "kind": "person"},
+        {"home": {"zip": "12"}, "kind": "person"},
+        {"home": None, "kind": "person"},
+        {"home": {"city": "Oslo"}, "work": {}, "kind": "person"},
+        {"home": {"city": "Oslo"}, "work": "Oslo", "kind": "person"},
+        {"home": {"city": "Oslo"}, "kind": "robot"},
+        {"home": {"city": "Oslo"}},
+        {},
+    ]),
+    ({"const": None}, [None, 0, False, "", "null"]),
+    ({"const": "a"}, ["a", "ab", "", 1]),
+    ({"const": 12}, [12, 1, 123, "12"]),
+    ({"const": {"a": [1, None]}}, [{"a": [1, None]}, {"a": [1]}, {}]),
+    ({"const": 2, "enum": [1, 2]}, [1, 2, 3]),
+    ({"anyOf": [{"type": "string"}]}, ["", "a", 1, None]),
+    ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, [0, -12, 1.5, None, "1", True]),
+    ({"anyOf": [{"type": "integer"}, {"type": "number"}]}, [1, -2, 2.25, "1", None]),
+    ({"anyOf": [{"type": "number"}, {"type": "integer"}, {"type": "string"}]}, [1, 2.25, "x", None]),
+    ({"anyOf": [{"type": ["integer", "string"]}, {"type": ["null", "number"]}]}, [1, 2.5, "x", None, True]),
+    ({"anyOf": [{"type": "boolean"}, {"type": ["boolean", "null"]}]}, [True, False, None, 1]),
+    ({"anyOf": [{"type": "array", "items": {"type": "integer"}, "maxItems": 2}, {"type": "integer"}]},
+     [[], [1], [1, 2], [1, 2, 3], 1, ["a"], "a"]),
+    ({"anyOf": [{"const": "a"}, {"const": "ab"}, {"const": 1}, {"enum": [12, "b"]}]},
+     ["a", "ab", "b", "abc", 1, 12, 2, 123, None]),
+    ({"anyOf": [{"type": "string", "enum": ["a", 1]}, {"type": "integer"}]}, ["a", 1, 2, "b"]),
+    ({"anyOf": [{"anyOf": [{"type": "string", "maxLength": 1}, {"type": "null"}]}, {"type": "boolean"}]},
+     ["", "a", "ab", None, True, 1]),
+    ({"type": "array", "items": {"anyOf": [{"$ref": "#/definitions/n"}, {"const": "x"}]},
+      "definitions": {"n": {"type": "integer"}}}, [[], [1, "x", 2], ["y"], [None]]),
+    ({"$ref": "#/$defs/Outer", "$defs": {
+        "Outer": {"type": "object", "properties": {"in": {"$ref": "#/$defs/Inner"}}, "required": ["in"]},
+        "Inner": {"enum": ["p", "q"]}}}, [{"in": "p"}, {"in": "q"}, {"in": "r"}, {}, "p"]),
+    ({"$ref": "#/$defs/a~1b~0c", "$defs": {"a/b~c": {"type": "null"}}}, [None, 1]),
+    # Keyword names are ordinary property names and enum data where they appear as such.
+    ({"type": "object", "properties": {
+        "$ref": {"type": "integer"}, "const": {"type": "null"}, "anyOf": {"type": "boolean"},
+        "$defs": {"enum": [{"$ref": "#/nowhere"}]}}, "additionalProperties": False},
+     [{"$ref": 1}, {"const": None}, {"anyOf": True}, {"$defs": {"$ref": "#/nowhere"}}, {"$ref": "x"},
+      {"$defs": {}}]),
+    # A definition nothing refers to imposes nothing.
+    ({"type": "null", "$defs": {"Unused": {"not": {}}}}, [None, 1]),
+]
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1, 2])
+@pytest.mark.parametrize("schema,values", COMPOSED)
+def test_references_constants_and_alternatives_agree_with_independent_validator(
+        schema, values, chunk_size):
+    validator = Draft202012Validator(schema)
+    outcomes = set()
+    for value in values:
+        document = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        expected = validator.is_valid(value)
+        outcomes.add(expected)
+        assert accepts(schema, document, chunk_size) is expected, value
+        if expected:
+            assert json.loads(_rust.validate_json_output(json.dumps(schema), document)) == value
+        else:
+            with pytest.raises(ValueError, match="does not satisfy"):
+                _rust.validate_json_output(json.dumps(schema), document)
+    assert outcomes == {True, False}
+
+
+@pytest.mark.parametrize("schema", [schema for schema, _ in COMPOSED])
+def test_references_constants_and_alternatives_never_strand_generation(schema):
+    """Random choices always have a next byte until the document is complete and valid."""
+    vocabulary = [bytes([byte]) for byte in range(0x20, 0x7f)]
+    constraint = _rust.GrammarConstraint(vocabulary)
+    constraint.compile_json_schema(json.dumps(schema))
+    validator = Draft202012Validator(schema)
+    rng = random.Random(7)
+    completed = 0
+    for _ in range(40):
+        state = constraint.init_state()
+        output = b""
+        try:
+            for _ in range(400):
+                if constraint.is_match_state(state):
+                    validator.validate(json.loads(output))
+                    completed += 1
+                    if rng.random() < 0.5:
+                        break
+                valid = [token for token in constraint.get_valid_token_ids(state)
+                         if vocabulary[token] != b" "]
+                if not valid:
+                    assert constraint.is_match_state(state), output
+                    break
+                # Prefer closing so open strings, numbers, and containers end.
+                closing = [token for token in valid if vocabulary[token] in (b'"', b"}", b"]")]
+                token = rng.choice(closing if closing and rng.random() < 0.6 else valid)
+                following = constraint.advance_state(state, token)
+                constraint.release_state(state)
+                state = following
+                output += vocabulary[token]
+        finally:
+            constraint.release_state(state)
+    assert completed >= 20
+
+
+def test_pydantic_model_schemas_are_accepted():
+    from enum import Enum
+    from typing import Literal, Optional, Union
+
+    from pydantic import BaseModel
+
+    class Color(str, Enum):
+        red = "red"
+        blue = "blue"
+
+    class Address(BaseModel):
+        street: str
+        color: Color
+
+    class Person(BaseModel):
+        kind: Literal["person"]
+        home: Address
+        others: list[Address]
+        nickname: Optional[str] = None
+        score: Union[int, float, None]
+        tag: Union[int, str]
+        shade: Optional[Color] = None
+
+    person = Person(kind="person", home=Address(street="1 Elm", color="red"),
+                    others=[Address(street="", color="blue")], score=2.5, tag="x", shade="red")
+    schema = Person.model_json_schema()
+    assert accepts(schema, person.model_dump_json(), 1)
+    sparse = '{"kind":"person","home":{"street":"a","color":"blue"},"others":[],"score":3,"tag":7}'
+    assert accepts(schema, sparse, 1)
+    Person.model_validate_json(sparse)
+    for wrong in (sparse.replace("blue", "green"), sparse.replace('"person"', '"robot"'),
+                  sparse.replace('"tag":7', '"tag":null')):
+        assert not accepts(schema, wrong, 1)
+
+
+def test_references_that_expand_without_bound_are_rejected():
+    doubling = {f"d{index}": {"type": "object", "properties": {
+        side: {"$ref": f"#/$defs/d{index + 1}"} for side in ("l", "r")}} for index in range(40)}
+    doubling["d40"] = {"type": "null"}
+    chain = {f"d{index}": {"type": "array", "items": {"$ref": f"#/$defs/d{index + 1}"}}
+             for index in range(2000)}
+    chain["d2000"] = {"type": "null"}
+    values = {"e": {"enum": list(range(1000))}}
+    wide = {"type": "object", "properties": {f"p{i}": {"$ref": "#/$defs/e"} for i in range(20)}}
+    for schema, message in (
+        ({"$ref": "#/$defs/d0", "$defs": doubling}, "too many schemas"),
+        ({"$ref": "#/$defs/d0", "$defs": chain}, "nested too deeply"),
+        ({**wide, "$defs": values}, "too many schemas"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            _rust.validate_json_schema(json.dumps(schema))
+    # The limit counts only what references expand to.
+    _rust.validate_json_schema(json.dumps({"type": "object", "properties": {
+        f"p{index}": {"type": "integer"} for index in range(12_000)}}))
+
+
+def test_deepest_accepted_reference_chain_can_be_generated():
+    # Every link is two levels: the reference and the array it names.
+    links = 62
+    definitions = {f"d{index}": {"type": "array", "items": {"$ref": f"#/$defs/d{index + 1}"}}
+                   for index in range(links)}
+    definitions[f"d{links}"] = {"const": 1}
+    schema = {"$ref": "#/$defs/d0", "$defs": definitions}
+    assert accepts(schema, "[" * links + "1" + "]" * links, 1)
+    definitions[f"d{links}"] = {"type": "array", "items": {"type": "array", "items": {"type": "null"}}}
+    with pytest.raises(ValueError, match="nested too deeply"):
+        _rust.validate_json_schema(json.dumps(schema))
+
+
+def test_errors_name_the_place_that_uses_a_reference():
+    schema = {"type": "object", "properties": {"age": {"$ref": "#/$defs/Age"}},
+              "$defs": {"Age": {"type": "integer", "minimum": 18}}}
+    with pytest.raises(ValueError, match=r"\$\.properties\[\"age\"\]: unsupported keyword 'minimum'"):
+        _rust.validate_json_schema(json.dumps(schema))
+    with pytest.raises(ValueError, match=r"more than one can start with '\{'"):
+        _rust.validate_json_schema('{"anyOf":[{"type":"object"},{"type":"object"}]}')
+    with pytest.raises(ValueError, match="recursive"):
+        _rust.validate_json_schema(
+            '{"$ref":"#/$defs/A","$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/A"}}}}')
 
 
 def test_generated_candidate_corpus_agrees_with_independent_validator():

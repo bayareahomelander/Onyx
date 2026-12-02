@@ -378,7 +378,16 @@ def test_json_compaction_preserves_numeric_precision(monkeypatch):
 @pytest.mark.parametrize(
     "finish_reason,text", [("length", ' { "answer":'), ("stop", '{"answer":"yes"}')]
 )
-def test_response_format_and_json_exhaustion_contract(monkeypatch, stream, finish_reason, text):
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"answer": {"type": "string"}},
+        {"answer": {"anyOf": [{"$ref": "#/$defs/Answer"}, {"type": "null"}]}},
+    ],
+)
+def test_response_format_and_json_exhaustion_contract(
+    monkeypatch, stream, finish_reason, text, answer
+):
     engine = _engine(FakeTokenizer({(31,): text}))
     result = _result([31], finish_reason)
     calls = _fake_generation(monkeypatch, [result])
@@ -388,8 +397,9 @@ def test_response_format_and_json_exhaustion_contract(monkeypatch, stream, finis
     monkeypatch.setattr(server, "_build_vocabulary", lambda *_args: object())
     schema = {
         "type": "object",
-        "properties": {"answer": {"type": "string"}},
+        "properties": answer,
         "required": ["answer"],
+        "$defs": {"Answer": {"const": "yes", "type": "string"}},
     }
     with TestClient(create_app(engine=engine)) as client:
         response = client.post(
@@ -439,6 +449,8 @@ def test_response_format_and_json_exhaustion_contract(monkeypatch, stream, finis
         ({"regex": "["}, 400),
         ({"regex": "a$b"}, 400),
         ({"json_schema": {"type": "string", "pattern": "^[0-9]{5}$", "maxLength": 3}}, 400),
+        ({"json_schema": {"anyOf": [{"type": "object"}, {"type": "object"}]}}, 400),
+        ({"json_schema": {"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/A"}}}}, 400),
         ({"json_schema": {"type": "string", "pattern": "^[0-9]{5}$", "minLength": 6}}, 400),
         ({"response_format": {"type": "json_object"}}, 422),
         (
