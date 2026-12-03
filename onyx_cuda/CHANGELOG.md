@@ -9,6 +9,10 @@
   models with nested models, optional fields, enums, and single-value literals
   previously returned HTTP 400. Recursive definitions, and branches that could
   start the same way, still do. `docs/api.md` lists the rules.
+- Whole numbers now accept `minimum`, `maximum`, `exclusiveMinimum`, and
+  `exclusiveMaximum`. Ranges on `number` still return HTTP 400.
+- A schema may name its dialect with `$schema`, as schemas made by Zod do, if it
+  is JSON Schema draft 2020-12, 2019-09, or draft-07.
 
 ### Fixes
 

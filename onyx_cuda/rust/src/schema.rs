@@ -30,10 +30,25 @@ fn is_annotation(key: &str) -> bool {
     ANNOTATIONS.contains(&key)
 }
 
+/// Dialects whose meaning agrees with the supported keywords, without a final '#'.
+const DIALECTS: [&str; 3] = [
+    "https://json-schema.org/draft/2020-12/schema",
+    "https://json-schema.org/draft/2019-09/schema",
+    "http://json-schema.org/draft-07/schema",
+];
+
 /// Rewrite a schema without references: each `$ref` becomes the definition it
-/// names, and each `const` a one-value `enum`. Annotations are dropped; every
-/// other keyword is kept for `validate_schema` to check.
+/// names, and each `const` a one-value `enum`. Annotations and the dialect are
+/// dropped; every other keyword is kept for `validate_schema` to check.
 pub fn resolve_schema(schema: &Value) -> Result<Value, ConstraintError> {
+    if let Some(dialect) = schema.get("$schema") {
+        let known = dialect
+            .as_str()
+            .is_some_and(|name| DIALECTS.contains(&name.strip_suffix('#').unwrap_or(name)));
+        if !known {
+            return Err(invalid("$", format!("unsupported $schema {dialect}")));
+        }
+    }
     for key in ["$defs", "definitions"] {
         if schema.get(key).is_some_and(|value| !value.is_object()) {
             return Err(invalid("$", format!("{key} must be an object")));
@@ -83,7 +98,8 @@ impl<'a> Resolver<'a> {
             }
         }
         let is_ignored = |key: &str| {
-            is_annotation(key) || (depth == 0 && matches!(key, "$defs" | "definitions"))
+            is_annotation(key)
+                || (depth == 0 && matches!(key, "$schema" | "$defs" | "definitions"))
         };
 
         if let Some(reference) = object.get("$ref") {
@@ -160,6 +176,127 @@ impl<'a> Resolver<'a> {
                     format!("$ref '{reference}' does not name a definition in $defs or definitions"),
                 )
             })
+    }
+}
+
+const RANGE_KEYS: [&str; 4] = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"];
+
+/// The whole numbers an `integer` schema allows. Bounds are 64-bit, so 128-bit
+/// arithmetic on values within them cannot overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IntegerRange {
+    min: Option<i128>,
+    max: Option<i128>,
+}
+
+impl IntegerRange {
+    /// The range of a schema whose bounds are valid; None without any bound.
+    pub fn from_schema(schema: &Value) -> Option<Self> {
+        let bound = |key| schema.get(key).and_then(Value::as_i64).map(i128::from);
+        let range = Self {
+            min: bound("minimum")
+                .into_iter()
+                .chain(bound("exclusiveMinimum").map(|value| value + 1))
+                .max(),
+            max: bound("maximum")
+                .into_iter()
+                .chain(bound("exclusiveMaximum").map(|value| value - 1))
+                .min(),
+        };
+        (range.min.is_some() || range.max.is_some()).then_some(range)
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!((self.min, self.max), (Some(min), Some(max)) if min > max)
+    }
+
+    fn contains(&self, value: i128) -> bool {
+        self.min.map_or(true, |min| value >= min) && self.max.map_or(true, |max| value <= max)
+    }
+
+    /// Whether this complete JSON integer, written without a fraction or
+    /// exponent, is in range.
+    pub fn contains_text(&self, text: &str) -> bool {
+        let (negative, digits) = split_sign(text);
+        // Longer than any bound: too large to parse, and equally far outside.
+        let magnitude = digits.parse().unwrap_or(i128::MAX);
+        self.contains(if negative { -magnitude } else { magnitude })
+    }
+
+    /// Whether adding digits, or none, to this start of a JSON integer can
+    /// still give one in range. A '-' must lead to a negative number, so it is
+    /// not offered merely to write -0.
+    pub fn allows_prefix(&self, text: &str) -> bool {
+        let (negative, digits) = split_sign(text);
+        // The allowed magnitudes of this sign, other than zero.
+        let (least, most) = if negative {
+            (self.max.map(|max| -max), self.min.map(|min| -min))
+        } else {
+            (self.min, self.max)
+        };
+        let least = least.unwrap_or(1).max(1);
+        if digits.is_empty() {
+            return most.map_or(true, |most| least <= most);
+        }
+        if digits == "0" {
+            return self.contains(0);
+        }
+        let Some(most) = most else {
+            return true;
+        };
+        // Each further digit widens what the prefix can become tenfold.
+        let mut first: i128 = digits.parse().unwrap_or(i128::MAX);
+        let mut width = 1;
+        while first <= most {
+            if first + width > least {
+                return true;
+            }
+            first *= 10;
+            width *= 10;
+        }
+        false
+    }
+}
+
+fn split_sign(text: &str) -> (bool, &str) {
+    match text.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, text),
+    }
+}
+
+/// The value of a number that `is_integer` accepts, limited to what i128 holds.
+fn integer_value(number: &serde_json::Number) -> i128 {
+    let text = number.to_string();
+    let (negative, text) = split_sign(&text);
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = format!("{whole}{fraction}");
+    let magnitude = if digits.bytes().all(|digit| digit == b'0') {
+        0
+    } else {
+        // An exponent too large for i64 leaves a nonzero integer past any bound.
+        match exponent.parse::<i64>() {
+            Err(_) => i128::MAX,
+            Ok(exponent) => {
+                let zeros = exponent.saturating_sub(fraction.len() as i64);
+                if zeros < 0 {
+                    // Integrality means that the digits cut off are all zeros.
+                    digits.truncate(digits.len().saturating_sub(zeros.unsigned_abs() as usize));
+                    digits.parse().unwrap_or(i128::MAX)
+                } else if zeros > 40 {
+                    i128::MAX
+                } else {
+                    digits.push_str(&"0".repeat(zeros as usize));
+                    digits.parse().unwrap_or(i128::MAX)
+                }
+            }
+        }
+    };
+    if negative {
+        -magnitude
+    } else {
+        magnitude
     }
 }
 
@@ -255,6 +392,10 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
                 | "minItems"
                 | "maxItems"
                 | "anyOf"
+                | "minimum"
+                | "maximum"
+                | "exclusiveMinimum"
+                | "exclusiveMaximum"
         ) && !is_annotation(key)
         {
             return Err(invalid(path, format!("unsupported keyword '{key}'")));
@@ -312,6 +453,7 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
             SchemaType::String,
             &["pattern", "minLength", "maxLength"][..],
         ),
+        (SchemaType::Integer, &RANGE_KEYS[..]),
     ] {
         if keys.iter().any(|key| object.contains_key(*key)) && !types.contains(&kind) {
             return Err(invalid(
@@ -375,6 +517,23 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
             }
         }
     }
+    for key in RANGE_KEYS {
+        let Some(bound) = schema.get(key) else {
+            continue;
+        };
+        if types.contains(&SchemaType::Number) {
+            return Err(invalid(
+                path,
+                format!("{key} is supported for integer, not for number"),
+            ));
+        }
+        if bound.as_i64().is_none() {
+            return Err(invalid(path, format!("{key} must be a 64-bit whole number")));
+        }
+    }
+    if IntegerRange::from_schema(schema).is_some_and(|range| range.is_empty()) {
+        return Err(invalid(path, "no whole number is within the range"));
+    }
     if let Some(pattern) = schema.get("pattern") {
         let pattern = pattern
             .as_str()
@@ -421,9 +580,23 @@ fn alternatives(schema: &Value) -> Vec<&Value> {
     }
 }
 
+/// Whether a value of this schema, which is neither an enum nor an anyOf, can
+/// start with this byte.
+fn can_start(schema: &Value, byte: u8) -> bool {
+    let range = IntegerRange::from_schema(schema);
+    SchemaType::types_from_value(schema).iter().any(|kind| {
+        kind.can_start(byte)
+            && (*kind != SchemaType::Integer
+                || range.map_or(true, |range| {
+                    range.allows_prefix((byte as char).encode_utf8(&mut [0; 4]))
+                }))
+    })
+}
+
 /// The parser follows one branch, chosen by a value's first byte, so no byte may
 /// start values of two branches that need different rules from there on. Enum
-/// branches are parsed as one, and numbers and literals carry no rules.
+/// branches are parsed as one, and literals carry no rules. Numbers may overlap
+/// if a branch without a range covers them; it is tried first.
 fn check_alternatives(schema: &Value, path: &str) -> Result<(), ConstraintError> {
     let (enums, typed): (Vec<&Value>, Vec<&Value>) = alternatives(schema)
         .into_iter()
@@ -433,18 +606,23 @@ fn check_alternatives(schema: &Value, path: &str) -> Result<(), ConstraintError>
         .flat_map(|branch| enum_candidates(branch))
         .filter_map(|value| value.first().copied())
         .collect();
-    let typed: Vec<Vec<SchemaType>> = typed
-        .into_iter()
-        .map(SchemaType::types_from_value)
-        .collect();
     for byte in 0..=u8::MAX {
-        let count = typed
+        let claims: Vec<&Value> = typed
             .iter()
-            .filter(|types| types.iter().any(|kind| kind.can_start(byte)))
-            .count();
-        if (count > 0 && enum_bytes.contains(&byte))
-            || (count > 1 && matches!(byte, b'"' | b'{' | b'['))
-        {
+            .copied()
+            .filter(|branch| can_start(branch, byte))
+            .collect();
+        let ambiguous = match byte {
+            b'"' | b'{' | b'[' => claims.len() > 1,
+            b'-' | b'0'..=b'9' => {
+                claims.len() > 1
+                    && claims
+                        .iter()
+                        .all(|branch| IntegerRange::from_schema(branch).is_some())
+            }
+            _ => false,
+        };
+        if ambiguous || (!claims.is_empty() && enum_bytes.contains(&byte)) {
             return Err(invalid(
                 path,
                 format!(
@@ -524,6 +702,11 @@ pub fn value_matches_schema(value: &Value, schema: &Value) -> bool {
         .is_some_and(|values| !values.contains(value))
     {
         return false;
+    }
+    if let (Some(range), Value::Number(number)) = (IntegerRange::from_schema(schema), value) {
+        if !range.contains(integer_value(number)) {
+            return false;
+        }
     }
     if let Some(text) = value.as_str() {
         let length = text.chars().count() as u64;
@@ -676,6 +859,8 @@ pub struct PropertyBlueprint {
     pub min_length: Option<usize>,
     /// for strings: max char count
     pub max_length: Option<usize>,
+    /// for integers: the allowed values
+    pub integer_range: Option<IntegerRange>,
     /// for arrays: min item count
     pub min_items: Option<usize>,
     /// for arrays: max item count
@@ -689,11 +874,13 @@ impl PropertyBlueprint {
         let (enums, mut typed): (Vec<&Value>, Vec<&Value>) = alternatives(value)
             .into_iter()
             .partition(|branch| branch.get("enum").is_some());
-        // a digit must open the branch that allows fractions, if there is one
+        // a digit must open the branch that allows the most numbers: one with
+        // fractions if there is one, and any other before one with a range
         typed.sort_by_key(|branch| {
-            !SchemaType::types_from_value(branch)
+            let fractions = SchemaType::types_from_value(branch)
                 .iter()
-                .any(|kind| matches!(kind, SchemaType::Number | SchemaType::Any))
+                .any(|kind| matches!(kind, SchemaType::Number | SchemaType::Any));
+            (!fractions, IntegerRange::from_schema(branch).is_some())
         });
         let mut any_of: Vec<Arc<PropertyBlueprint>> = typed
             .into_iter()
@@ -805,6 +992,7 @@ impl PropertyBlueprint {
             pattern,
             min_length,
             max_length,
+            integer_range: IntegerRange::from_schema(value),
             min_items,
             max_items,
             object_blueprint,

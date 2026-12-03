@@ -35,10 +35,11 @@ JSON Schema constraints; these combinations return HTTP 422.
 
 JSON Schema support is a checked subset: `type` (a name or a list of names),
 `properties`, `required`, boolean `additionalProperties`, `items`, `enum`,
-`const`, `anyOf`, `$ref`, `pattern`, `minLength`/`maxLength`, and
-`minItems`/`maxItems`, plus the annotations `title`, `description`, `default`,
-`examples`, and `$comment`. Other keywords, such as `oneOf`, `format`, or
-`minimum`, are rejected rather than ignored.
+`const`, `anyOf`, `$ref`, `pattern`, `minLength`/`maxLength`,
+`minItems`/`maxItems`, `minimum`/`maximum`, and
+`exclusiveMinimum`/`exclusiveMaximum`, plus the annotations `title`,
+`description`, `default`, `examples`, and `$comment`. Other keywords, such as
+`oneOf`, `format`, or `multipleOf`, are rejected rather than ignored.
 
 - **`$ref`** must name a definition at the top of the schema, as
   `#/$defs/<name>` or `#/definitions/<name>`. A definition that contains itself
@@ -48,9 +49,17 @@ JSON Schema support is a checked subset: `type` (a name or a list of names),
   as a string or null, or an object or a list. Two branches that both allow
   strings, two that both allow objects, or two that both allow lists are
   rejected. Fixed values (`enum` or `const`) may share a first character with
-  each other, but not with another kind of branch. Number branches may overlap.
+  each other, but not with another kind of branch. Number branches may overlap,
+  unless every branch a number could belong to has a range.
 - **`$ref` and `anyOf`** can stand beside annotations, but not beside other
   keywords.
+- **Number ranges** work with `integer`, including `["integer", "null"]`, but
+  not with `number`. Bounds must be 64-bit whole numbers. Each digit must leave
+  some number in range reachable, so with a `minimum` of 18 and no `maximum`, a
+  number that starts as `12` must grow, for example to `120`. A `maximum`
+  prevents such jumps past it.
+- **`$schema`** may appear at the top of the schema and must name JSON Schema
+  draft 2020-12, 2019-09, or draft-07.
 
 Generated objects contain only declared properties, however
 `additionalProperties` is set. A schema `pattern` matches anywhere in the

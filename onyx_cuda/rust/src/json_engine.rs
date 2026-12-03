@@ -11,7 +11,9 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::constraint::{ConstraintEngine, ConstraintError, ScanKey};
-use crate::schema::{resolve_schema, PropertyBlueprint, SchemaBlueprint, SchemaType};
+use crate::schema::{
+    resolve_schema, IntegerRange, PropertyBlueprint, SchemaBlueprint, SchemaType,
+};
 use crate::regex_engine::StringPattern;
 
 /// syntax state within an object scope
@@ -339,6 +341,8 @@ pub struct NumberState {
     expect_digit: bool,
     /// whether this is an integer (blocks decimal point and exponent)
     is_integer: bool,
+    /// for integers: the allowed values
+    range: Option<IntegerRange>,
 }
 
 impl Default for NumberState {
@@ -349,6 +353,7 @@ impl Default for NumberState {
             has_exponent: false,
             expect_digit: false,
             is_integer: false,
+            range: None,
         }
     }
 }
@@ -532,6 +537,7 @@ impl PartialEq for JsonScanKey {
                         && a.has_exponent == b.has_exponent
                         && a.expect_digit == b.expect_digit
                         && a.is_integer == b.is_integer
+                        && a.range == b.range
                 }
                 (Scope::Boolean(a), Scope::Boolean(b)) => {
                     a.target == b.target && a.position == b.position
@@ -583,6 +589,7 @@ impl Hash for JsonScanKey {
                     number.has_exponent,
                     number.expect_digit,
                     number.is_integer,
+                    number.range,
                 )
                     .hash(state),
                 Scope::Boolean(boolean) => (boolean.target, boolean.position).hash(state),
@@ -652,7 +659,11 @@ impl JsonEngine {
 
     #[inline]
     fn number_is_complete(state: &NumberState) -> bool {
-        !state.expect_digit && serde_json::from_str::<serde_json::Number>(&state.buffer).is_ok()
+        !state.expect_digit
+            && serde_json::from_str::<serde_json::Number>(&state.buffer).is_ok()
+            && state
+                .range
+                .map_or(true, |range| range.contains_text(&state.buffer))
     }
 
     fn complete(stack: &[Scope], finished: bool) -> bool {
@@ -754,6 +765,12 @@ impl JsonEngine {
                         ns.buffer.push(byte as char);
                         ns.expect_digit = byte == b'-';
                         ns.is_integer = *schema_type == SchemaType::Integer;
+                        if ns.is_integer {
+                            ns.range = item_bp.as_ref().and_then(|bp| bp.integer_range);
+                            if ns.range.is_some_and(|range| !range.allows_prefix(&ns.buffer)) {
+                                return false;
+                            }
+                        }
                         stack.push(Scope::Number(ns));
                         return true;
                     }
@@ -1153,7 +1170,9 @@ impl JsonEngine {
                         }
                         state.buffer.push(byte as char);
                         state.expect_digit = false;
-                        return true;
+                        return state
+                            .range
+                            .map_or(true, |range| range.allows_prefix(&state.buffer));
                     }
                     if byte == b'.'
                         && !state.expect_digit

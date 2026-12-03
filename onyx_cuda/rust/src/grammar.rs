@@ -577,6 +577,11 @@ mod tests {
                 true,
             ),
             (r#"{"type":"array","items":{"type":"number"}}"#, "[1,-2.5,30]", true),
+            (
+                r#"{"type":"object","properties":{"a":{"type":"integer","minimum":-20,"maximum":120},"b":{"type":"integer","minimum":12}}}"#,
+                r#"{"a":12,"b":12}"#,
+                true,
+            ),
             ("(ab|a)+c?", "abaabc", false),
         ];
         for (grammar, document, json) in cases {

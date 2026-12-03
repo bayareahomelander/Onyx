@@ -457,7 +457,7 @@ def test_response_format_and_json_exhaustion_contract(
             {
                 "response_format": {
                     "type": "json_schema",
-                    "json_schema": {"name": "age", "schema": {"type": "integer", "minimum": 18}},
+                    "json_schema": {"name": "age", "schema": {"type": "integer", "multipleOf": 2}},
                 }
             },
             400,
@@ -1259,12 +1259,12 @@ def test_real_uvicorn_api_phase_gate(monkeypatch):
                     **payload,
                     "json_schema": {
                         "type": "object",
-                        "properties": {"age": {"type": "integer", "minimum": 18}},
+                        "properties": {"age": {"type": "integer", "multipleOf": 2}},
                     },
                 },
             )
             assert unsupported.status_code == 400
-            assert "unsupported keyword 'minimum'" in unsupported.json()["detail"]
+            assert "unsupported keyword 'multipleOf'" in unsupported.json()["detail"]
 
             # Permanent GPU/API regression: raw UTF-8 and surrogate-pair-sized characters.
             unicode_schema = {"type": "string", "enum": ["é🚀"], "minLength": 2, "maxLength": 2}

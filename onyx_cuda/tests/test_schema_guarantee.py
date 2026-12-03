@@ -390,14 +390,34 @@ def test_schema_validity_across_token_boundaries(schema, document, expected, chu
 @pytest.mark.parametrize(
     "schema",
     [
-        {"type": "integer", "minimum": 18},
-        {"type": "object", "properties": {"age": {"type": "integer", "minimum": 18}}},
+        {"type": "integer", "multipleOf": 2},
+        {"type": "object", "properties": {"age": {"type": "integer", "multipleOf": 2}}},
         {"type": "array", "items": {"type": "number", "maximum": 10}},
+        {"type": ["integer", "number"], "minimum": 1},
+        {"type": "string", "minimum": 1},
+        {"minimum": 1},
+        {"type": "integer", "minimum": 1.5},
+        {"type": "integer", "minimum": "1"},
+        {"type": "integer", "minimum": None},
+        {"type": "integer", "exclusiveMinimum": True},
+        {"type": "integer", "maximum": 2**63},
+        {"type": "integer", "minimum": -(2**63) - 1},
+        {"type": "integer", "minimum": 5, "maximum": 4},
+        {"type": "integer", "exclusiveMinimum": 4, "maximum": 4},
+        {"type": "integer", "exclusiveMinimum": 4, "exclusiveMaximum": 5},
+        {"type": "integer", "minimum": 5, "enum": [1, 2]},
+        {"type": "integer", "maximum": 5, "const": 6},
+        {"anyOf": [{"type": "integer", "maximum": 15}, {"type": "integer", "minimum": 20}]},
+        {"anyOf": [{"type": "integer", "minimum": 1}, {"const": 5}]},
+        {"$schema": "http://json-schema.org/draft-04/schema#", "type": "null"},
+        {"$schema": "https://example.invalid/schema", "type": "null"},
+        {"$schema": 1, "type": "null"},
+        {"type": "array", "items": {"$schema": "https://json-schema.org/draft/2020-12/schema"}},
         {"type": "string", "format": "email"},
         {"anyOf": []},
         {"anyOf": {"type": "string"}},
         {"anyOf": [{"type": "string"}, True]},
-        {"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 1}]},
+        {"anyOf": [{"type": "string"}, {"type": "integer", "multipleOf": 2}]},
         {"anyOf": [{"type": "string"}], "type": "string"},
         {"anyOf": [{"type": "string"}], "enum": ["a"]},
         {"anyOf": [{"type": "string"}], "const": "a"},
@@ -421,7 +441,7 @@ def test_schema_validity_across_token_boundaries(schema, document, expected, chu
          "$defs": {"A": {"type": "object", "properties": {"x": {"type": "string"}}}}},
         {"$ref": "#/$defs/A%42", "$defs": {"A%42": {"type": "string"}}},
         {"$ref": "#/$defs/A", "type": "string", "$defs": {"A": {"type": "string"}}},
-        {"$ref": "#/$defs/A", "$defs": {"A": {"type": "integer", "minimum": 1}}},
+        {"$ref": "#/$defs/A", "$defs": {"A": {"type": "integer", "multipleOf": 2}}},
         {"$ref": "#/$defs/A", "$defs": {"A": True}},
         {"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/A"}}},
         {"$ref": "#/$defs/A", "$defs": {"A": {"type": "array", "items": {"$ref": "#/$defs/B"}},
@@ -532,6 +552,28 @@ COMPOSED = [
         "$defs": {"enum": [{"$ref": "#/nowhere"}]}}, "additionalProperties": False},
      [{"$ref": 1}, {"const": None}, {"anyOf": True}, {"$defs": {"$ref": "#/nowhere"}}, {"$ref": "x"},
       {"$defs": {}}]),
+    ({"type": "integer", "minimum": 18, "maximum": 120}, [17, 18, 99, 120, 121, 1, 1000, -18, 0]),
+    ({"type": "integer", "exclusiveMinimum": -3, "exclusiveMaximum": 3}, [-3, -2, 0, 2, 3, 20]),
+    ({"type": "integer", "minimum": 2, "exclusiveMinimum": 4, "maximum": 9, "exclusiveMaximum": 7},
+     [2, 4, 5, 6, 7, 9]),
+    ({"type": ["integer", "null"], "minimum": 0}, [0, 7, 10**30, -1, -(10**30), None, "1"]),
+    ({"type": "integer", "maximum": -5}, [-5, -50, -(10**30), -4, 0, 5]),
+    # Zod's z.int() bounds, and the widest bounds accepted.
+    ({"type": "integer", "minimum": -(2**53) + 1, "maximum": 2**53 - 1},
+     [0, 2**53 - 1, 2**53, -(2**53) + 1, -(2**53), 10**15, 10**16]),
+    ({"type": "integer", "minimum": -(2**63), "maximum": 2**63 - 1},
+     [2**63 - 1, 2**63, -(2**63), -(2**63) - 1, 10**40, -(10**40)]),
+    ({"type": "integer", "minimum": 2, "enum": [1, 2, 30]}, [1, 2, 30, 3]),
+    ({"anyOf": [{"type": "integer", "minimum": 1, "maximum": 5}, {"type": "null"}]},
+     [1, 5, 6, 0, 15, None]),
+    ({"anyOf": [{"type": "integer", "minimum": 0, "maximum": 5}, {"type": "integer", "maximum": -8}]},
+     [0, 5, 6, -8, -80, -7, 51]),
+    ({"anyOf": [{"type": "integer", "minimum": 5}, {"type": "integer"}]}, [1, 5, -5, 1.5]),
+    ({"anyOf": [{"type": "integer", "minimum": 5}, {"type": "integer"}, {"type": "number"}]},
+     [1, 5, -5, 1.5, "1"]),
+    ({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array",
+      "items": {"$ref": "#/$defs/Stars"}, "$defs": {"Stars": {"type": "integer", "minimum": 1, "maximum": 5}}},
+     [[], [1, 5], [0], [6], [1, 12]]),
     # A definition nothing refers to imposes nothing.
     ({"type": "null", "$defs": {"Unused": {"not": {}}}}, [None, 1]),
 ]
@@ -592,11 +634,100 @@ def test_references_constants_and_alternatives_never_strand_generation(schema):
     assert completed >= 20
 
 
+RANGES = [(0, 0), (1, 5), (0, 9), (18, 120), (-5, 5), (-120, -18), (-1, 0), (0, 1), (99, 101),
+          (-101, 99), (7, 300), (250, 255), (-999, 999), (10, 10), (-10, -10), (101, 109)]
+
+
+@pytest.mark.parametrize("in_list", [False, True])
+@pytest.mark.parametrize("minimum,maximum", RANGES)
+def test_range_prefixes_match_a_list_of_every_number(minimum, maximum, in_list):
+    """Each typed prefix allows exactly the next characters that some number in range needs."""
+    words = {str(value) for value in range(minimum, maximum + 1)}
+    if minimum < 0 <= maximum:
+        words.add("-0")  # Valid JSON for zero, offered only beside other negative numbers.
+    vocabulary = [character.encode() for character in "0123456789-[]"]
+    constraint = _rust.GrammarConstraint(vocabulary)
+    schema = {"type": "integer", "minimum": minimum, "maximum": maximum}
+    constraint.compile_json_schema(json.dumps(
+        {"type": "array", "items": schema, "minItems": 1} if in_list else schema))
+    prefixes = {word[:length] for word in words for length in range(len(word) + 1)}
+    for prefix in prefixes:
+        state = constraint.init_state()
+        try:
+            for character in "[" * in_list + prefix:
+                token = vocabulary.index(character.encode())
+                assert token in constraint.get_valid_token_ids(state), prefix
+                previous = state
+                state = constraint.advance_state(state, token)
+                constraint.release_state(previous)
+            allowed = {vocabulary[token].decode() for token in constraint.get_valid_token_ids(state)}
+            assert allowed - {"]"} == {character for character in "0123456789-"
+                                       if prefix + character in prefixes}, prefix
+            # A lone number ends by itself; one in a list can end at the bracket.
+            complete = "]" in allowed if in_list else constraint.is_match_state(state)
+            assert complete == (prefix in words), prefix
+        finally:
+            constraint.release_state(state)
+
+
+@pytest.mark.parametrize("schema,word", [
+    ({"minimum": 18}, lambda value: value >= 18),
+    ({"minimum": -7}, lambda value: value >= -7),
+    ({"maximum": 250}, lambda value: value <= 250),
+    ({"maximum": -31}, lambda value: value <= -31),
+    ({"exclusiveMinimum": 0}, lambda value: value > 0),
+    ({"exclusiveMaximum": 0}, lambda value: value < 0),
+])
+def test_one_sided_range_prefixes_match_a_list_of_numbers(schema, word):
+    # Two more digits than any bound decide every prefix of up to three characters.
+    words = {str(value) for value in range(-99_999, 100_000) if word(value)}
+    prefixes = {item[:length] for item in words for length in range(min(len(item), 5) + 1)}
+    constraint = _rust.GrammarConstraint([character.encode() for character in "0123456789-"])
+    constraint.compile_json_schema(json.dumps({"type": "integer", **schema}))
+    for prefix in (item for item in prefixes if len(item) <= 2):
+        state = constraint.init_state()
+        try:
+            for character in prefix:
+                previous = state
+                state = constraint.advance_state(state, "0123456789-".index(character))
+                constraint.release_state(previous)
+            allowed = {"0123456789-"[token] for token in constraint.get_valid_token_ids(state)}
+            allowed -= {"0"} if prefix == "-" else set()  # -0 is zero, and not in the list.
+            assert allowed == {character for character in "0123456789-"
+                               if prefix + character in prefixes}, prefix
+        finally:
+            constraint.release_state(state)
+
+
+@pytest.mark.parametrize("document,expected", [
+    ("5", True), ("5.0", True), ("50e-1", True), ("0.5e1", True), ("1e1", True), ("10.00", True),
+    ("4", False), ("11", False), ("11.0", False), ("1e2", False), ("-5", False), ("-0", False),
+    ("0e99999999999999999999", False), ("1e99999999999999999999", False),
+    ("-1e99999999999999999999", False), ("9" * 60, False), ("5" + "0" * 60 + "e-60", True),
+])
+def test_range_validation_uses_the_exact_value_of_any_spelling(document, expected):
+    schema = '{"type":"integer","minimum":5,"maximum":10}'
+    if expected:
+        _rust.validate_json_output(schema, document)
+    else:
+        with pytest.raises(ValueError, match="does not satisfy"):
+            _rust.validate_json_output(schema, document)
+
+
+@pytest.mark.parametrize("dialect", [
+    "https://json-schema.org/draft/2020-12/schema", "https://json-schema.org/draft/2020-12/schema#",
+    "https://json-schema.org/draft/2019-09/schema", "http://json-schema.org/draft-07/schema#",
+    "http://json-schema.org/draft-07/schema",
+])
+def test_known_dialects_are_accepted(dialect):
+    assert accepts({"$schema": dialect, "type": "integer"}, "1")
+
+
 def test_pydantic_model_schemas_are_accepted():
     from enum import Enum
     from typing import Literal, Optional, Union
 
-    from pydantic import BaseModel
+    from pydantic import BaseModel, Field
 
     class Color(str, Enum):
         red = "red"
@@ -614,6 +745,8 @@ def test_pydantic_model_schemas_are_accepted():
         score: Union[int, float, None]
         tag: Union[int, str]
         shade: Optional[Color] = None
+        stars: int = Field(default=3, ge=1, le=5)
+        rank: Optional[int] = Field(default=None, gt=0)
 
     person = Person(kind="person", home=Address(street="1 Elm", color="red"),
                     others=[Address(street="", color="blue")], score=2.5, tag="x", shade="red")
@@ -623,7 +756,8 @@ def test_pydantic_model_schemas_are_accepted():
     assert accepts(schema, sparse, 1)
     Person.model_validate_json(sparse)
     for wrong in (sparse.replace("blue", "green"), sparse.replace('"person"', '"robot"'),
-                  sparse.replace('"tag":7', '"tag":null')):
+                  sparse.replace('"tag":7', '"tag":null'), sparse.replace('"tag":7', '"tag":7,"stars":6'),
+                  sparse.replace('"tag":7', '"tag":7,"rank":0')):
         assert not accepts(schema, wrong, 1)
 
 
@@ -663,8 +797,8 @@ def test_deepest_accepted_reference_chain_can_be_generated():
 
 def test_errors_name_the_place_that_uses_a_reference():
     schema = {"type": "object", "properties": {"age": {"$ref": "#/$defs/Age"}},
-              "$defs": {"Age": {"type": "integer", "minimum": 18}}}
-    with pytest.raises(ValueError, match=r"\$\.properties\[\"age\"\]: unsupported keyword 'minimum'"):
+              "$defs": {"Age": {"type": "integer", "multipleOf": 2}}}
+    with pytest.raises(ValueError, match=r"\$\.properties\[\"age\"\]: unsupported keyword 'multipleOf'"):
         _rust.validate_json_schema(json.dumps(schema))
     with pytest.raises(ValueError, match=r"more than one can start with '\{'"):
         _rust.validate_json_schema('{"anyOf":[{"type":"object"},{"type":"object"}]}')
@@ -739,9 +873,9 @@ def test_invalid_schema_is_rejected_without_prefilling_models():
         max_tokens=1,
         eos_token_ids=[],
         token_byte_vocabulary=TokenByteVocabulary([b"0"], 0, 0),
-        json_schema='{"type":"integer","minimum":18}',
+        json_schema='{"type":"integer","multipleOf":2}',
     )
-    with pytest.raises(ValueError, match="unsupported keyword 'minimum'"):
+    with pytest.raises(ValueError, match="unsupported keyword 'multipleOf'"):
         generate_tokens(object(), **options)
-    with pytest.raises(ValueError, match="unsupported keyword 'minimum'"):
+    with pytest.raises(ValueError, match="unsupported keyword 'multipleOf'"):
         generate_speculative(object(), object(), gamma=1, **options)
