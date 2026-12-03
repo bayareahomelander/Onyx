@@ -576,6 +576,16 @@ mod tests {
                 r#"[{"text":"abab","kind":"n"},{"text":null},"ab",12,-2.5,null]"#,
                 true,
             ),
+            (
+                r#"{"type":"array","items":{"anyOf":[{"type":"object","properties":{"a":{"type":"string"},"k":{"const":"x"}},"required":["k"]},{"type":"object","properties":{"a":{"type":"string","maxLength":3},"k":{"const":"y"}},"required":["k"]},{"type":"object","properties":{"a":{"anyOf":[{"const":"aa"},{"type":"integer"}]}}}]}}"#,
+                r#"[{"a":"aaa","k":"y"},{"a":"aaaa","k":"x"},{"a":"aa"},{"a":12}]"#,
+                true,
+            ),
+            (
+                r#"{"anyOf":[{"const":1},{"type":"integer","minimum":12},{"type":"number"}]}"#,
+                "1250",
+                true,
+            ),
             (r#"{"type":"array","items":{"type":"number"}}"#, "[1,-2.5,30]", true),
             (
                 r#"{"type":"object","properties":{"a":{"type":"integer","minimum":-20,"maximum":120},"b":{"type":"integer","minimum":12}}}"#,

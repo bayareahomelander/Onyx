@@ -35,24 +35,30 @@ JSON Schema constraints; these combinations return HTTP 422.
 
 JSON Schema support is a checked subset: `type` (a name or a list of names),
 `properties`, `required`, boolean `additionalProperties`, `items`, `enum`,
-`const`, `anyOf`, `$ref`, `pattern`, `minLength`/`maxLength`,
+`const`, `anyOf`, `oneOf`, `$ref`, `pattern`, `minLength`/`maxLength`,
 `minItems`/`maxItems`, `minimum`/`maximum`, and
 `exclusiveMinimum`/`exclusiveMaximum`, plus the annotations `title`,
 `description`, `default`, `examples`, and `$comment`. Other keywords, such as
-`oneOf`, `format`, or `multipleOf`, are rejected rather than ignored.
+`allOf`, `format`, or `multipleOf`, are rejected rather than ignored.
 
 - **`$ref`** must name a definition at the top of the schema, as
   `#/$defs/<name>` or `#/definitions/<name>`. A definition that contains itself
   is rejected, as is a schema whose references expand to more than 10,000
   schemas and enum values or nest more than 127 levels deep.
-- **`anyOf`** branches must differ in the first character of their values, such
-  as a string or null, or an object or a list. Two branches that both allow
-  strings, two that both allow objects, or two that both allow lists are
-  rejected. Fixed values (`enum` or `const`) may share a first character with
-  each other, but not with another kind of branch. Number branches may overlap,
-  unless every branch a number could belong to has a range.
-- **`$ref` and `anyOf`** can stand beside annotations, but not beside other
-  keywords.
+- **`anyOf`** branches may start the same way, such as two kinds of object, or a
+  fixed string and any string. Output may follow any branch that still fits. At
+  most 64 branches may allow the same kind of value (objects, lists, strings, or
+  numbers), counting the branches of unions nested inside them. Fixed values
+  (`enum` or `const`) together count as one branch.
+- **`oneOf`** works like `anyOf`, but no value may match two branches, so a schema
+  is rejected unless Onyx can tell that its branches exclude each other. Objects
+  do if a property that either one requires has fixed values that differ, such as
+  `"kind": "cat"` and `"kind": "dog"`. A `oneOf` has at most 1,000 branches.
+- **`discriminator`** may stand beside `oneOf` or `anyOf`, as in schemas made by
+  Pydantic. Every branch must be an object that declares the property it names,
+  and output always includes that property. Its `mapping` is not used.
+- **`$ref`, `anyOf`, and `oneOf`** can stand beside annotations, but not beside
+  other keywords or each other.
 - **Number ranges** work with `integer`, including `["integer", "null"]`, but
   not with `number`. Bounds must be 64-bit whole numbers. Each digit must leave
   some number in range reachable, so with a `minimum` of 18 and no `maximum`, a

@@ -26,6 +26,12 @@ const MAX_SCHEMA_DEPTH: usize = 127;
 /// refer to each other repeatedly can otherwise grow exponentially.
 const MAX_REFERENCED_NODES: usize = 10_000;
 
+/// Branches the parser may follow at once, which bounds the work per token.
+const MAX_READINGS: usize = 64;
+
+/// Branches of a oneOf, every two of which are compared.
+const MAX_EXCLUSIVE_BRANCHES: usize = 1_000;
+
 fn is_annotation(key: &str) -> bool {
     ANNOTATIONS.contains(&key)
 }
@@ -38,8 +44,9 @@ const DIALECTS: [&str; 3] = [
 ];
 
 /// Rewrite a schema without references: each `$ref` becomes the definition it
-/// names, and each `const` a one-value `enum`. Annotations and the dialect are
-/// dropped; every other keyword is kept for `validate_schema` to check.
+/// names, each `const` a one-value `enum`, and a `discriminator` a required
+/// property of every branch. Annotations and the dialect are dropped; every other
+/// keyword is kept for `validate_schema` to check.
 pub fn resolve_schema(schema: &Value) -> Result<Value, ConstraintError> {
     if let Some(dialect) = schema.get("$schema") {
         let known = dialect
@@ -132,10 +139,11 @@ impl<'a> Resolver<'a> {
                     Value::Object(properties)
                 }
                 ("items", items) => self.resolve(items, &format!("{path}.items"), depth + 1)?,
-                ("anyOf", Value::Array(branches)) => {
+                ("discriminator", _) if union(schema).is_some() => continue,
+                ("anyOf" | "oneOf", Value::Array(branches)) => {
                     let mut alternatives = Vec::with_capacity(branches.len());
                     for (index, branch) in branches.iter().enumerate() {
-                        let path = format!("{path}.anyOf[{index}]");
+                        let path = format!("{path}.{key}[{index}]");
                         alternatives.push(self.resolve(branch, &path, depth + 1)?);
                     }
                     Value::Array(alternatives)
@@ -154,7 +162,11 @@ impl<'a> Resolver<'a> {
             }
             resolved.insert("enum".into(), Value::Array(vec![constant.clone()]));
         }
-        Ok(Value::Object(resolved))
+        let mut resolved = Value::Object(resolved);
+        if let (Some(discriminator), Some(_)) = (object.get("discriminator"), union(schema)) {
+            require_property(&mut resolved, discriminator_name(discriminator, path)?, path)?;
+        }
+        Ok(resolved)
     }
 
     /// The definition named by a `#/$defs/<name>` or `#/definitions/<name>`.
@@ -177,6 +189,52 @@ impl<'a> Resolver<'a> {
                 )
             })
     }
+}
+
+/// The property that tells the branches of a union apart. The mapping from its
+/// values to branches adds nothing to what the branches say themselves.
+fn discriminator_name<'a>(discriminator: &'a Value, path: &str) -> Result<&'a str, ConstraintError> {
+    discriminator
+        .as_object()
+        .filter(|object| {
+            object
+                .keys()
+                .all(|key| matches!(key.as_str(), "propertyName" | "mapping"))
+        })
+        .and_then(|object| object.get("propertyName")?.as_str())
+        .ok_or_else(|| {
+            invalid(path, "discriminator must have a propertyName, and otherwise only a mapping")
+        })
+}
+
+/// Require a property in every branch, as a discriminator does. Pydantic leaves
+/// it optional where it has a default, and yet refuses objects without it.
+fn require_property(schema: &mut Value, name: &str, path: &str) -> Result<(), ConstraintError> {
+    for key in UNION_KEYS {
+        if let Some(branches) = schema.get_mut(key).and_then(Value::as_array_mut) {
+            return branches
+                .iter_mut()
+                .try_for_each(|branch| require_property(branch, name, path));
+        }
+    }
+    let is_object = schema.get("type").is_some_and(|kind| kind == "object");
+    let declared = schema.get("properties").and_then(|p| p.get(name)).is_some();
+    let Some(object) = schema.as_object_mut().filter(|_| is_object && declared) else {
+        return Err(invalid(
+            path,
+            format!("every branch must be an object that declares the discriminator '{name}'"),
+        ));
+    };
+    let required = object
+        .entry("required")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    // validate_schema reports a list that is not an array.
+    if let Some(names) = required.as_array_mut() {
+        if !names.iter().any(|value| value == name) {
+            names.push(name.into());
+        }
+    }
+    Ok(())
 }
 
 const RANGE_KEYS: [&str; 4] = ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"];
@@ -208,6 +266,13 @@ impl IntegerRange {
 
     fn is_empty(&self) -> bool {
         matches!((self.min, self.max), (Some(min), Some(max)) if min > max)
+    }
+
+    fn is_exclusive_of(&self, other: &Self) -> bool {
+        let above = |low: &Self, high: &Self| {
+            low.max.zip(high.min).is_some_and(|(max, min)| max < min)
+        };
+        above(self, other) || above(other, self)
     }
 
     fn contains(&self, value: i128) -> bool {
@@ -392,6 +457,7 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
                 | "minItems"
                 | "maxItems"
                 | "anyOf"
+                | "oneOf"
                 | "minimum"
                 | "maximum"
                 | "exclusiveMinimum"
@@ -401,21 +467,30 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
             return Err(invalid(path, format!("unsupported keyword '{key}'")));
         }
     }
-    if let Some(branches) = schema.get("anyOf") {
+    if let Some((keyword, branches)) = union(schema) {
         if let Some(key) = object
             .keys()
-            .find(|&key| key != "anyOf" && !is_annotation(key))
+            .find(|&key| key != keyword && !is_annotation(key))
         {
-            return Err(invalid(path, format!("anyOf cannot be combined with '{key}'")));
+            return Err(invalid(path, format!("{keyword} cannot be combined with '{key}'")));
         }
         let branches = branches
             .as_array()
             .filter(|branches| !branches.is_empty())
-            .ok_or_else(|| invalid(path, "anyOf must be a nonempty array"))?;
+            .ok_or_else(|| invalid(path, format!("{keyword} must be a nonempty array")))?;
         for (index, branch) in branches.iter().enumerate() {
-            validate_schema(branch, &format!("{path}.anyOf[{index}]"))?;
+            validate_schema(branch, &format!("{path}.{keyword}[{index}]"))?;
         }
-        return check_alternatives(schema, path);
+        if readings(schema) > MAX_READINGS {
+            return Err(invalid(
+                path,
+                format!("more than {MAX_READINGS} {keyword} branches can start the same way"),
+            ));
+        }
+        if keyword == "oneOf" {
+            check_exclusive(branches, path)?;
+        }
+        return Ok(());
     }
     if let Some(value) = schema.get("type") {
         let types: Vec<&Value> = match value {
@@ -572,67 +647,166 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
     Ok(())
 }
 
-/// The branches of an `anyOf`, flattening an `anyOf` that is itself a branch.
+const UNION_KEYS: [&str; 2] = ["anyOf", "oneOf"];
+
+/// The keyword that makes this schema a union, and its value.
+fn union(schema: &Value) -> Option<(&'static str, &Value)> {
+    UNION_KEYS
+        .into_iter()
+        .find_map(|key| Some((key, schema.get(key)?)))
+}
+
+/// The branches of a union, flattening any that are themselves unions. A schema
+/// that is not a union is its own only branch.
 fn alternatives(schema: &Value) -> Vec<&Value> {
-    match schema.get("anyOf").and_then(Value::as_array) {
+    match union(schema).and_then(|(_, branches)| branches.as_array()) {
         Some(branches) => branches.iter().flat_map(alternatives).collect(),
         None => vec![schema],
     }
 }
 
-/// Whether a value of this schema, which is neither an enum nor an anyOf, can
-/// start with this byte.
-fn can_start(schema: &Value, byte: u8) -> bool {
-    let range = IntegerRange::from_schema(schema);
-    SchemaType::types_from_value(schema).iter().any(|kind| {
-        kind.can_start(byte)
-            && (*kind != SchemaType::Integer
-                || range.map_or(true, |range| {
-                    range.allows_prefix((byte as char).encode_utf8(&mut [0; 4]))
-                }))
+/// The kinds of value whose first bytes differ. Any integer is also a number.
+const KINDS: [SchemaType; 6] = [
+    SchemaType::Object,
+    SchemaType::Array,
+    SchemaType::String,
+    SchemaType::Number,
+    SchemaType::Boolean,
+    SchemaType::Null,
+];
+
+/// Whether a schema that is not a union allows values of this kind.
+fn allows_kind(schema: &Value, kind: &SchemaType) -> bool {
+    SchemaType::types_from_value(schema).iter().any(|allowed| {
+        allowed == kind
+            || *allowed == SchemaType::Any
+            || (*allowed == SchemaType::Integer && *kind == SchemaType::Number)
     })
 }
 
-/// The parser follows one branch, chosen by a value's first byte, so no byte may
-/// start values of two branches that need different rules from there on. Enum
-/// branches are parsed as one, and literals carry no rules. Numbers may overlap
-/// if a branch without a range covers them; it is tried first.
-fn check_alternatives(schema: &Value, path: &str) -> Result<(), ConstraintError> {
+/// The most ways the parser may have to read a start of a value at once: one for
+/// each branch that a value of one kind could belong to, times those within it.
+/// Enum branches are parsed as one.
+fn readings(schema: &Value) -> usize {
     let (enums, typed): (Vec<&Value>, Vec<&Value>) = alternatives(schema)
         .into_iter()
         .partition(|branch| branch.get("enum").is_some());
-    let enum_bytes: HashSet<u8> = enums
+    let within = |branch: &Value, kind: &SchemaType| match kind {
+        SchemaType::Object => branch
+            .get("properties")
+            .and_then(Value::as_object)
+            .and_then(|properties| properties.values().map(readings).max())
+            .unwrap_or(1),
+        SchemaType::Array => branch.get("items").map_or(1, readings),
+        _ => 1,
+    };
+    let most = KINDS
         .iter()
-        .flat_map(|branch| enum_candidates(branch))
-        .filter_map(|value| value.first().copied())
-        .collect();
-    for byte in 0..=u8::MAX {
-        let claims: Vec<&Value> = typed
-            .iter()
-            .copied()
-            .filter(|branch| can_start(branch, byte))
-            .collect();
-        let ambiguous = match byte {
-            b'"' | b'{' | b'[' => claims.len() > 1,
-            b'-' | b'0'..=b'9' => {
-                claims.len() > 1
-                    && claims
-                        .iter()
-                        .all(|branch| IntegerRange::from_schema(branch).is_some())
+        .map(|kind| {
+            typed
+                .iter()
+                .filter(|branch| allows_kind(branch, kind))
+                .map(|branch| within(branch, kind))
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+    most + usize::from(!enums.is_empty())
+}
+
+/// Refuse a oneOf unless its branches provably exclude each other. Output is
+/// generated to match a branch, and could otherwise match a second one too.
+fn check_exclusive(branches: &[Value], path: &str) -> Result<(), ConstraintError> {
+    if branches.len() > MAX_EXCLUSIVE_BRANCHES {
+        return Err(invalid(
+            path,
+            format!("oneOf has more than {MAX_EXCLUSIVE_BRANCHES} branches"),
+        ));
+    }
+    for (index, branch) in branches.iter().enumerate() {
+        for (earlier, other) in branches[..index].iter().enumerate() {
+            if !exclusive(branch, other) {
+                return Err(invalid(
+                    path,
+                    format!(
+                        "oneOf branches {earlier} and {index} could both match. Give objects a required property whose fixed values differ, or use anyOf"
+                    ),
+                ));
             }
-            _ => false,
-        };
-        if ambiguous || (!claims.is_empty() && enum_bytes.contains(&byte)) {
-            return Err(invalid(
-                path,
-                format!(
-                    "anyOf branches must differ in their first character, but more than one can start with '{}'",
-                    byte as char
-                ),
-            ));
         }
     }
     Ok(())
+}
+
+/// Whether no value can match both schemas. False if that cannot be shown.
+fn exclusive(left: &Value, right: &Value) -> bool {
+    if union(left).is_some() || union(right).is_some() {
+        let others = alternatives(right);
+        return alternatives(left)
+            .into_iter()
+            .all(|branch| others.iter().all(|other| exclusive(branch, other)));
+    }
+    for (listed, other) in [(left, right), (right, left)] {
+        if let Some(values) = listed.get("enum").and_then(Value::as_array) {
+            return !values
+                .iter()
+                .any(|value| value_matches_schema(value, listed) && value_matches_schema(value, other));
+        }
+    }
+    KINDS
+        .iter()
+        .filter(|kind| allows_kind(left, kind) && allows_kind(right, kind))
+        .all(|kind| match kind {
+            SchemaType::Object => objects_exclusive(left, right),
+            SchemaType::Array => {
+                let nonempty = |schema: &Value| {
+                    schema.get("minItems").and_then(Value::as_u64).is_some_and(|min| min > 0)
+                };
+                lengths_exclusive(left, right, "minItems", "maxItems")
+                    || ((nonempty(left) || nonempty(right))
+                        && left
+                            .get("items")
+                            .zip(right.get("items"))
+                            .is_some_and(|(left, right)| exclusive(left, right)))
+            }
+            SchemaType::String => lengths_exclusive(left, right, "minLength", "maxLength"),
+            // Only schemas whose numbers are all integers have a range.
+            SchemaType::Number => IntegerRange::from_schema(left)
+                .zip(IntegerRange::from_schema(right))
+                .is_some_and(|(left, right)| left.is_exclusive_of(&right)),
+            _ => false,
+        })
+}
+
+fn lengths_exclusive(left: &Value, right: &Value, min_key: &str, max_key: &str) -> bool {
+    let length = |schema: &Value, key| schema.get(key).and_then(Value::as_u64);
+    [(left, right), (right, left)].into_iter().any(|(longer, shorter)| {
+        length(longer, min_key)
+            .zip(length(shorter, max_key))
+            .is_some_and(|(min, max)| min > max)
+    })
+}
+
+/// Objects exclude each other if one requires a property that the other forbids,
+/// or that cannot hold a value both allow.
+fn objects_exclusive(left: &Value, right: &Value) -> bool {
+    fn required(schema: &Value) -> impl Iterator<Item = &str> {
+        let names = schema.get("required").and_then(Value::as_array);
+        names.into_iter().flatten().filter_map(Value::as_str)
+    }
+    let property = |schema, name| Value::get(schema, "properties")?.get(name);
+    let forbids_others =
+        |schema: &Value| schema.get("additionalProperties") == Some(&Value::Bool(false));
+    // Each name once: comparing nested properties twice would double at every level.
+    let names: HashSet<&str> = required(left).chain(required(right)).collect();
+    names
+        .into_iter()
+        .any(|name| match (property(left, name), property(right, name)) {
+            (Some(left), Some(right)) => exclusive(left, right),
+            (Some(_), None) => forbids_others(right),
+            (None, Some(_)) => forbids_others(left),
+            (None, None) => false,
+        })
 }
 
 /// The serialized enum values that satisfy the enum's sibling constraints.
@@ -676,12 +850,55 @@ fn is_integer(value: &Value) -> bool {
     exponent >= decimals as i64 - trailing_zeros as i64
 }
 
+/// Equality as JSON Schema defines it, in which 1, 1.0, and 10e-1 are one value.
+fn same_value(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(left), Value::Number(right)) => {
+            left == right || decimal(left) == decimal(right)
+        }
+        (Value::Array(left), Value::Array(right)) => {
+            left.len() == right.len() && left.iter().zip(right).all(|(l, r)| same_value(l, r))
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .all(|(key, l)| right.get(key).is_some_and(|r| same_value(l, r)))
+        }
+        _ => left == right,
+    }
+}
+
+/// A number's sign, its digits without outer zeros, and the power of ten of the
+/// last one. Zero has no digits or sign.
+fn decimal(number: &serde_json::Number) -> (bool, String, i128) {
+    let text = number.to_string();
+    let (negative, text) = split_sign(&text);
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{whole}{fraction}");
+    let trimmed = digits.trim_end_matches('0');
+    let significant = trimmed.trim_start_matches('0');
+    if significant.is_empty() {
+        return (false, String::new(), 0);
+    }
+    // An exponent beyond i64 saturates, which only makes extreme numbers equal.
+    let exponent = exponent.parse::<i64>().unwrap_or(if exponent.starts_with('-') {
+        i64::MIN
+    } else {
+        i64::MAX
+    });
+    let power = exponent as i128 - fraction.len() as i128 + (digits.len() - trimmed.len()) as i128;
+    (negative, significant.to_string(), power)
+}
+
 /// Used for intersecting enums with their sibling constraints and checking completion.
 pub fn value_matches_schema(value: &Value, schema: &Value) -> bool {
-    if let Some(branches) = schema.get("anyOf").and_then(Value::as_array) {
-        return branches
+    if let Some((keyword, Value::Array(branches))) = union(schema) {
+        let mut matching = branches
             .iter()
-            .any(|branch| value_matches_schema(value, branch));
+            .filter(|branch| value_matches_schema(value, branch));
+        return matching.next().is_some() && (keyword == "anyOf" || matching.next().is_none());
     }
     let types = SchemaType::types_from_value(schema);
     if !types.iter().any(|kind| match kind {
@@ -699,7 +916,7 @@ pub fn value_matches_schema(value: &Value, schema: &Value) -> bool {
     if schema
         .get("enum")
         .and_then(Value::as_array)
-        .is_some_and(|values| !values.contains(value))
+        .is_some_and(|values| !values.iter().any(|listed| same_value(listed, value)))
     {
         return false;
     }
@@ -844,7 +1061,7 @@ impl SchemaType {
 /// a parsed property definition from a JSON schema
 #[derive(Debug, Clone, Default)]
 pub struct PropertyBlueprint {
-    /// for anyOf: the branches, in the order to try them; nothing else applies
+    /// for anyOf and oneOf: the branches; nothing else applies
     pub any_of: Vec<Arc<PropertyBlueprint>>,
     /// allowed types (supports union types)
     pub schema_types: Vec<SchemaType>,
@@ -869,19 +1086,11 @@ pub struct PropertyBlueprint {
 }
 
 impl PropertyBlueprint {
-    /// create the blueprint of an anyOf that check_alternatives accepted
+    /// create the blueprint of a union, with its enum branches as one
     fn from_alternatives(value: &Value) -> Self {
-        let (enums, mut typed): (Vec<&Value>, Vec<&Value>) = alternatives(value)
+        let (enums, typed): (Vec<&Value>, Vec<&Value>) = alternatives(value)
             .into_iter()
             .partition(|branch| branch.get("enum").is_some());
-        // a digit must open the branch that allows the most numbers: one with
-        // fractions if there is one, and any other before one with a range
-        typed.sort_by_key(|branch| {
-            let fractions = SchemaType::types_from_value(branch)
-                .iter()
-                .any(|kind| matches!(kind, SchemaType::Number | SchemaType::Any));
-            (!fractions, IntegerRange::from_schema(branch).is_some())
-        });
         let mut any_of: Vec<Arc<PropertyBlueprint>> = typed
             .into_iter()
             .map(|branch| Arc::new(PropertyBlueprint::from_value("_branch", branch)))
@@ -900,7 +1109,7 @@ impl PropertyBlueprint {
 
     /// create a property blueprint from a JSON schema value
     pub fn from_value(_name: &str, value: &Value) -> Self {
-        if value.get("anyOf").is_some() {
+        if union(value).is_some() {
             return Self::from_alternatives(value);
         }
         let schema_types = SchemaType::types_from_value(value);
@@ -1130,5 +1339,25 @@ mod tests {
         let person = person_prop.object_blueprint.as_ref().unwrap();
         assert!(person.properties.contains_key("name"));
         assert!(person.properties.contains_key("age"));
+    }
+
+    #[test]
+    fn test_one_of_matches_exactly_one_branch() {
+        // validate_schema refuses branches that overlap; this check does not rely on it.
+        let branches = json!([
+            {"type": "integer", "maximum": 5},
+            {"type": "integer", "minimum": 5}
+        ]);
+        let one_of = json!({ "oneOf": branches });
+        let any_of = json!({ "anyOf": branches });
+        for (value, one, any) in [
+            (json!(4), true, true),
+            (json!(5), false, true),
+            (json!(6), true, true),
+            (json!("5"), false, false),
+        ] {
+            assert_eq!(value_matches_schema(&value, &one_of), one, "{value}");
+            assert_eq!(value_matches_schema(&value, &any_of), any, "{value}");
+        }
     }
 }

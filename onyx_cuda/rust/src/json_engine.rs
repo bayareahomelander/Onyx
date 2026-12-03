@@ -477,33 +477,15 @@ fn same_arc<T>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
     }
 }
 
-/// A parser stack used as a scan-cache key. Byte validation reads only the
-/// stack, so equal keys have equal scans except for tokens that complete the
-/// document, whose final check also reads the output. Blueprints and patterns
-/// compare by identity; the key owns them, so a cached address cannot be
-/// reused by a different blueprint.
-#[derive(Clone)]
-pub struct JsonScanKey(Vec<Scope>);
-
-impl JsonScanKey {
-    fn new(stack: &[Scope]) -> Self {
-        let mut stack = stack.to_vec();
-        for scope in &mut stack {
-            match scope {
-                Scope::String(state) | Scope::Object { key_state: state, .. } => {
-                    state.canonicalize_count()
-                }
-                _ => {}
-            }
-        }
-        Self(stack)
-    }
-}
-
-impl PartialEq for JsonScanKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().zip(&other.0).all(|pair| match pair {
+/// Whether two stacks allow the same continuations. Blueprints and patterns
+/// compare by identity. The innermost scopes are the likeliest to differ.
+fn same_stack(left: &[Scope], right: &[Scope]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .rev()
+            .zip(right.iter().rev())
+            .all(|pair| match pair {
                 (Scope::Root, Scope::Root) => true,
                 (
                     Scope::Object {
@@ -555,6 +537,34 @@ impl PartialEq for JsonScanKey {
                 }
                 _ => false,
             })
+}
+
+/// The parser stacks used as a scan-cache key. Byte validation reads only the
+/// stacks, so equal keys have equal scans except for tokens that complete the
+/// document, whose final check also reads the output. The key owns its blueprints
+/// and patterns, so a cached address cannot be reused by a different one.
+#[derive(Clone)]
+pub struct JsonScanKey(Vec<Vec<Scope>>);
+
+impl JsonScanKey {
+    fn new<'a>(readings: impl Iterator<Item = &'a Vec<Scope>>) -> Self {
+        let mut readings: Vec<Vec<Scope>> = readings.cloned().collect();
+        for scope in readings.iter_mut().flatten() {
+            match scope {
+                Scope::String(state) | Scope::Object { key_state: state, .. } => {
+                    state.canonicalize_count()
+                }
+                _ => {}
+            }
+        }
+        Self(readings)
+    }
+}
+
+impl PartialEq for JsonScanKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(&other.0).all(|(left, right)| same_stack(left, right))
     }
 }
 
@@ -562,8 +572,10 @@ impl Eq for JsonScanKey {}
 
 impl Hash for JsonScanKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.len().hash(state);
-        for scope in &self.0 {
+        for stack in &self.0 {
+            stack.len().hash(state);
+        }
+        for scope in self.0.iter().flatten() {
             std::mem::discriminant(scope).hash(state);
             match scope {
                 Scope::Root => {}
@@ -605,7 +617,20 @@ impl Hash for JsonScanKey {
     }
 }
 
+/// what a token does to the output so far
+enum TokenCheck {
+    /// allowed, whatever the output
+    Allowed,
+    /// completes the document, which then does or does not satisfy the schema
+    Completes(bool),
+    /// not allowed, as no token that starts with this many of its bytes is
+    Rejected(usize),
+}
+
 /// a JSON schema constraint engine using stack-based scopes
+///
+/// where several branches of an anyOf or oneOf fit the output so far, the engine
+/// follows each on its own stack. An empty stack is a finished document.
 pub struct JsonEngine {
     vocab: Arc<Vec<Vec<u8>>>,
     vocab_size: usize,
@@ -613,8 +638,7 @@ pub struct JsonEngine {
     root_value_blueprint: Arc<PropertyBlueprint>,
     schema: Arc<Value>,
     output: Vec<u8>,
-    stack: Vec<Scope>,
-    finished: bool,
+    readings: Vec<Vec<Scope>>,
     dead: bool,
 }
 
@@ -631,8 +655,6 @@ impl JsonEngine {
 
         let vocab_size = vocabulary.len();
 
-        let stack = vec![Scope::Root];
-
         Ok(JsonEngine {
             vocab: Arc::new(vocabulary),
             vocab_size,
@@ -640,8 +662,7 @@ impl JsonEngine {
             root_value_blueprint,
             schema: Arc::new(schema),
             output: Vec::new(),
-            stack,
-            finished: false,
+            readings: vec![vec![Scope::Root]],
             dead: false,
         })
     }
@@ -666,8 +687,8 @@ impl JsonEngine {
                 .map_or(true, |range| range.contains_text(&state.buffer))
     }
 
-    fn complete(stack: &[Scope], finished: bool) -> bool {
-        (finished && stack.is_empty())
+    fn complete(stack: &[Scope]) -> bool {
+        stack.is_empty()
             || matches!(stack, [Scope::Number(state)] if Self::number_is_complete(state))
             || matches!(stack, [Scope::Enum(state)] if state.candidates.iter().any(|c| c.len() == state.cursor))
     }
@@ -692,7 +713,31 @@ impl JsonEngine {
         }
     }
 
-    /// helper function: push the appropriate value scope based on schema type
+    /// Start a value on this stack. Where more than one branch can start with
+    /// this byte, each further one continues on a copy of the stack.
+    fn open_value(
+        stack: &mut Vec<Scope>,
+        item_bp: &Option<Arc<PropertyBlueprint>>,
+        byte: u8,
+        forks: &mut Vec<Vec<Scope>>,
+    ) -> bool {
+        let mut opened = Vec::new();
+        Self::push_value_scope(&mut opened, item_bp, byte);
+        let mut opened = opened.into_iter();
+        let Some(first) = opened.next() else {
+            return false;
+        };
+        for scope in opened {
+            let mut fork = stack.clone();
+            fork.push(scope);
+            forks.push(fork);
+        }
+        stack.push(first);
+        true
+    }
+
+    /// helper function: push a value scope based on schema type, one for each
+    /// branch of an anyOf or oneOf that can start with this byte
     fn push_value_scope(
         stack: &mut Vec<Scope>,
         item_bp: &Option<Arc<PropertyBlueprint>>,
@@ -700,12 +745,11 @@ impl JsonEngine {
     ) -> bool {
         // priority: check for enum values first
         if let Some(bp) = item_bp {
-            // anyOf branches start differently, so the first that fits is the only choice
             if !bp.any_of.is_empty() {
-                return bp
-                    .any_of
-                    .iter()
-                    .any(|branch| Self::push_value_scope(stack, &Some(Arc::clone(branch)), byte));
+                for branch in &bp.any_of {
+                    Self::push_value_scope(stack, &Some(Arc::clone(branch)), byte);
+                }
+                return !stack.is_empty();
             }
             if let Some(ref enum_vals) = bp.enum_values {
                 // filter candidates that start with this byte
@@ -918,68 +962,99 @@ impl JsonEngine {
 
     /// check if a token is valid from the current state
     fn validate_token(&self, token_bytes: &[u8]) -> bool {
-        self.check_token(token_bytes).0
+        matches!(
+            self.check_token(token_bytes),
+            TokenCheck::Allowed | TokenCheck::Completes(true)
+        )
     }
 
-    /// Validity, and whether it also depended on the output (a token that
-    /// completes the document gets the final whole-document check).
-    fn check_token(&self, token_bytes: &[u8]) -> (bool, bool) {
-        if token_bytes.is_empty() || self.dead || self.finished {
-            return (false, false);
+    /// A token that completes the document gets the final whole-document check,
+    /// and so also depends on the output.
+    fn check_token(&self, token_bytes: &[u8]) -> TokenCheck {
+        if token_bytes.is_empty() || self.dead {
+            return TokenCheck::Rejected(0);
         }
 
-        let mut temp_stack = self.stack.clone();
-        let mut temp_finished = self.finished;
-
-        for &byte in token_bytes {
-            if !Self::validate_byte_static(
-                &self.root_blueprint,
-                &self.root_value_blueprint,
-                &mut temp_stack,
-                &mut temp_finished,
-                byte,
-            ) {
-                return (false, false);
+        // Most tokens that any reading allows are allowed by the first, so each
+        // is followed alone rather than all together.
+        let mut completes = false;
+        let mut rejected = 0;
+        for reading in self.open_readings() {
+            match self.follow(reading, token_bytes) {
+                Ok(false) => return TokenCheck::Allowed,
+                Ok(true) => completes = true,
+                Err(length) => rejected = rejected.max(length),
             }
         }
-
-        if Self::complete(&temp_stack, temp_finished) {
-            let mut output = self.output.clone();
-            output.extend_from_slice(token_bytes);
-            return (self.valid_completion(&output), true);
+        if !completes {
+            return TokenCheck::Rejected(rejected);
         }
-        (true, false)
+        let mut output = self.output.clone();
+        output.extend_from_slice(token_bytes);
+        TokenCheck::Completes(self.valid_completion(&output))
     }
 
-    /// advance the actual state with a byte
-    fn advance_byte(&mut self, byte: u8) -> Result<(), ConstraintError> {
-        let valid = Self::validate_byte_static(
-            &self.root_blueprint,
-            &self.root_value_blueprint,
-            &mut self.stack,
-            &mut self.finished,
-            byte,
-        );
-
-        if !valid {
-            self.dead = true;
-            return Err(ConstraintError::InvalidState(format!(
-                "Invalid byte '{}' (0x{:02x}) in current state",
-                byte as char, byte
-            )));
+    /// Whether these bytes leave this reading, and any it forks into, complete.
+    /// If they are not allowed, how many of them are enough to tell. A list is
+    /// made only once the reading forks.
+    fn follow(&self, reading: &[Scope], bytes: &[u8]) -> Result<bool, usize> {
+        let mut stack = reading.to_vec();
+        let mut forks = Vec::new();
+        let mut bytes = bytes.iter().enumerate();
+        while let Some((index, &byte)) = bytes.next() {
+            if !Self::validate_byte_static(&self.root_value_blueprint, &mut stack, byte, &mut forks)
+            {
+                return Err(index + 1);
+            }
+            if !forks.is_empty() {
+                forks.insert(0, stack);
+                Self::merge(&mut forks);
+                for (index, &byte) in bytes {
+                    if !self.advance_readings(&mut forks, byte) {
+                        return Err(index + 1);
+                    }
+                }
+                return Ok(forks.iter().all(|stack| Self::complete(stack)));
+            }
         }
-        Ok(())
+        Ok(Self::complete(&stack))
     }
 
-    /// static version of byte validation
+    /// Drop readings that equal an earlier one.
+    fn merge(readings: &mut Vec<Vec<Scope>>) {
+        for index in (1..readings.len()).rev() {
+            let (earlier, rest) = readings.split_at(index);
+            if earlier.iter().any(|stack| same_stack(stack, &rest[0])) {
+                readings.remove(index);
+            }
+        }
+    }
+
+    /// The readings that a further token could extend.
+    fn open_readings(&self) -> impl Iterator<Item = &Vec<Scope>> {
+        self.readings.iter().filter(|stack| !stack.is_empty())
+    }
+
+    /// Advance every reading, dropping those the byte rules out and those that
+    /// another now equals. Whether any is left.
+    fn advance_readings(&self, readings: &mut Vec<Vec<Scope>>, byte: u8) -> bool {
+        let mut forks = Vec::new();
+        readings.retain_mut(|stack| {
+            Self::validate_byte_static(&self.root_value_blueprint, stack, byte, &mut forks)
+        });
+        readings.append(&mut forks);
+        Self::merge(readings);
+        !readings.is_empty()
+    }
+
+    /// Advance one stack, adding to `forks` any further readings of this byte.
     fn validate_byte_static(
-        _root_blueprint: &Arc<SchemaBlueprint>,
         root_value_blueprint: &Arc<PropertyBlueprint>,
         stack: &mut Vec<Scope>,
-        finished: &mut bool,
         byte: u8,
+        forks: &mut Vec<Vec<Scope>>,
     ) -> bool {
-        if *finished {
+        if stack.is_empty() {
             return Self::is_whitespace(byte);
         }
         loop {
@@ -994,18 +1069,9 @@ impl JsonEngine {
                         return true;
                     }
 
-                    let mut value_stack = Vec::new();
-                    if Self::push_value_scope(
-                        &mut value_stack,
-                        &Some(Arc::clone(root_value_blueprint)),
-                        byte,
-                    ) {
-                        if let Some(value_scope) = value_stack.pop() {
-                            *scope = value_scope;
-                            return true;
-                        }
-                    }
-                    return false;
+                    stack.clear();
+                    let root = Some(Arc::clone(root_value_blueprint));
+                    return Self::open_value(stack, &root, byte, forks);
                 }
 
                 Scope::Object {
@@ -1041,11 +1107,7 @@ impl JsonEngine {
                                     return false;
                                 }
                                 stack.pop();
-                                if stack.is_empty() {
-                                    *finished = true;
-                                } else {
-                                    Self::update_parent_after_value(stack);
-                                }
+                                Self::update_parent_after_value(stack);
                                 return true;
                             }
                             return false;
@@ -1097,7 +1159,7 @@ impl JsonEngine {
                             let property =
                                 blueprint.get_property(key_buffer).cloned().map(Arc::new);
                             *syntax_state = ObjectSyntaxState::ExpectCommaOrEnd;
-                            return Self::push_value_scope(stack, &property, byte);
+                            return Self::open_value(stack, &property, byte, forks);
                         }
 
                         ObjectSyntaxState::ExpectCommaOrEnd => {
@@ -1122,11 +1184,7 @@ impl JsonEngine {
                                     return false;
                                 }
                                 stack.pop();
-                                if stack.is_empty() {
-                                    *finished = true;
-                                } else {
-                                    Self::update_parent_after_value(stack);
-                                }
+                                Self::update_parent_after_value(stack);
                                 return true;
                             }
                             return false;
@@ -1137,11 +1195,7 @@ impl JsonEngine {
                 Scope::String(state) => match state.advance(byte) {
                     Some(StringStep::End) => {
                         stack.pop();
-                        if stack.is_empty() {
-                            *finished = true;
-                        } else {
-                            Self::update_parent_after_value(stack);
-                        }
+                        Self::update_parent_after_value(stack);
                         return true;
                     }
                     Some(_) => return true,
@@ -1212,9 +1266,6 @@ impl JsonEngine {
                         if state.position == state.target.len() {
                             // Boolean complete
                             stack.pop();
-                            if stack.is_empty() {
-                                *finished = true;
-                            }
                         }
                         return true;
                     }
@@ -1229,9 +1280,6 @@ impl JsonEngine {
                         if state.position == 4 {
                             // Null complete
                             stack.pop();
-                            if stack.is_empty() {
-                                *finished = true;
-                            }
                         }
                         return true;
                     }
@@ -1255,11 +1303,7 @@ impl JsonEngine {
                                     }
                                 }
                                 stack.pop();
-                                if stack.is_empty() {
-                                    *finished = true;
-                                } else {
-                                    Self::update_parent_after_value(stack);
-                                }
+                                Self::update_parent_after_value(stack);
                                 return true;
                             }
                             // check maxitems before allowing new item
@@ -1272,7 +1316,7 @@ impl JsonEngine {
                             state.syntax_state = ArraySyntaxState::ExpectCommaOrEnd;
                             state.item_count += 1;
                             let item_bp = state.item_blueprint.clone();
-                            return Self::push_value_scope(stack, &item_bp, byte);
+                            return Self::open_value(stack, &item_bp, byte, forks);
                         }
 
                         ArraySyntaxState::ExpectCommaOrEnd => {
@@ -1297,11 +1341,7 @@ impl JsonEngine {
                                     }
                                 }
                                 stack.pop();
-                                if stack.is_empty() {
-                                    *finished = true;
-                                } else {
-                                    Self::update_parent_after_value(stack);
-                                }
+                                Self::update_parent_after_value(stack);
                                 return true;
                             }
                             return false;
@@ -1320,7 +1360,6 @@ impl JsonEngine {
                     if has_complete && Self::is_number_terminator(byte) {
                         stack.pop();
                         if stack.is_empty() {
-                            *finished = true;
                             return Self::is_whitespace(byte);
                         }
                         Self::update_parent_after_value(stack);
@@ -1348,9 +1387,6 @@ impl JsonEngine {
                     let new_cursor = state.cursor;
                     if state.candidates.iter().all(|c| c.len() == new_cursor) {
                         stack.pop();
-                        if stack.is_empty() {
-                            *finished = true;
-                        }
                     }
 
                     return true;
@@ -1366,10 +1402,10 @@ impl ConstraintEngine for JsonEngine {
     }
 
     fn scan_key(&self) -> Option<ScanKey> {
-        Some(if self.dead || self.finished {
+        Some(if self.dead || self.open_readings().next().is_none() {
             ScanKey::Empty
         } else {
-            ScanKey::Json(JsonScanKey::new(&self.stack))
+            ScanKey::Json(JsonScanKey::new(self.open_readings()))
         })
     }
 
@@ -1378,13 +1414,15 @@ impl ConstraintEngine for JsonEngine {
     }
 
     fn scan(&self) -> (Vec<usize>, Vec<usize>) {
-        if self.dead || self.finished {
+        if self.dead {
             return (Vec::new(), Vec::new());
         }
 
         let mut valid_tokens = Vec::new();
         let mut output_dependent = Vec::new();
         let mut first_bytes = [None; 256];
+        // Pairs of first bytes that some rejected token has ruled out.
+        let mut rejected_pairs = vec![false; 1 << 16];
         for (token_id, bytes) in self.vocab.iter().enumerate() {
             let Some(&first) = bytes.first() else {
                 continue;
@@ -1393,25 +1431,31 @@ impl ConstraintEngine for JsonEngine {
             // for every token with that prefix. Surviving tokens still receive the
             // full parser and completed-document validation.
             let allowed = *first_bytes[first as usize].get_or_insert_with(|| {
-                let mut stack = self.stack.clone();
-                let mut finished = self.finished;
-                Self::validate_byte_static(
-                    &self.root_blueprint,
-                    &self.root_value_blueprint,
-                    &mut stack,
-                    &mut finished,
-                    first,
-                )
+                let mut readings = self.open_readings().cloned().collect();
+                self.advance_readings(&mut readings, first)
             });
             if !allowed {
                 continue;
             }
-            let (valid, dependent) = self.check_token(bytes);
-            if valid {
-                valid_tokens.push(token_id);
+            let pair = bytes
+                .get(1)
+                .map(|&second| usize::from(first) << 8 | usize::from(second));
+            if pair.is_some_and(|pair| rejected_pairs[pair]) {
+                continue;
             }
-            if dependent {
-                output_dependent.push(token_id);
+            match self.check_token(bytes) {
+                TokenCheck::Allowed => valid_tokens.push(token_id),
+                TokenCheck::Completes(valid) => {
+                    if valid {
+                        valid_tokens.push(token_id);
+                    }
+                    output_dependent.push(token_id);
+                }
+                TokenCheck::Rejected(length) => {
+                    if let Some(pair) = pair.filter(|_| length <= 2) {
+                        rejected_pairs[pair] = true;
+                    }
+                }
             }
         }
 
@@ -1435,9 +1479,11 @@ impl ConstraintEngine for JsonEngine {
             ));
         }
 
+        let mut readings: Vec<Vec<Scope>> = self.open_readings().cloned().collect();
         for &byte in &bytes {
-            self.advance_byte(byte)?;
+            self.advance_readings(&mut readings, byte);
         }
+        self.readings = readings;
         self.output.extend_from_slice(&bytes);
 
         Ok(())
@@ -1445,7 +1491,7 @@ impl ConstraintEngine for JsonEngine {
 
     fn is_finished(&self) -> bool {
         !self.dead
-            && Self::complete(&self.stack, self.finished)
+            && self.readings.iter().any(|stack| Self::complete(stack))
             && self.valid_completion(&self.output)
     }
 
@@ -1461,8 +1507,7 @@ impl ConstraintEngine for JsonEngine {
             root_value_blueprint: Arc::clone(&self.root_value_blueprint),
             schema: Arc::clone(&self.schema),
             output: self.output.clone(),
-            stack: self.stack.clone(),
-            finished: self.finished,
+            readings: self.readings.clone(),
             dead: self.dead,
         })
     }
@@ -1486,8 +1531,18 @@ mod tests {
             b"[1,]".to_vec(),
             b"{} \n".to_vec(),
             b"\"a\":1}".to_vec(),
+            // A token ruled out by its third byte must not rule out the next one.
+            b"1,x".to_vec(),
+            b"1,1".to_vec(),
+            b"[1x".to_vec(),
+            b"[1]".to_vec(),
         ]);
         for (schema, document) in [
+            (r#"{"type":"array","items":{"type":"integer"}}"#, "[1,10]"),
+            (
+                r#"{"anyOf":[{"type":"array","items":{"type":"integer"}},{"type":"array","items":{"type":"string"}}]}"#,
+                "[1,10]",
+            ),
             (r#"{"type":"string","maxLength":2}"#, "\"é🚀\""),
             (r#"{"type":"string","pattern":"^é$"}"#, "\"\\u00e9\""),
             (r#"{"enum":[1,10]}"#, "10"),
@@ -1499,6 +1554,14 @@ mod tests {
             (
                 r##"{"type":"object","properties":{"a":{"anyOf":[{"$ref":"#/$defs/list"},{"type":"integer"},{"type":"number"},{"const":"é"},{"const":null}]}},"$defs":{"list":{"type":"array","items":{"const":10}}}}"##,
                 "{\"a\":1.5}",
+            ),
+            (
+                r#"{"type":"object","properties":{"a":{"anyOf":[{"type":"array","items":{"const":1}},{"type":"array","items":{"type":"integer"},"minItems":2},{"const":[10]}]}},"required":["a"]}"#,
+                "{\"a\":[1,10]}",
+            ),
+            (
+                r#"{"anyOf":[{"enum":[1,10]},{"type":"integer","minimum":5},{"type":"number"}]}"#,
+                "10",
             ),
         ] {
             let mut engine = JsonEngine::new(vocabulary.clone(), schema).unwrap();

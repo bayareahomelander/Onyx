@@ -407,8 +407,6 @@ def test_schema_validity_across_token_boundaries(schema, document, expected, chu
         {"type": "integer", "exclusiveMinimum": 4, "exclusiveMaximum": 5},
         {"type": "integer", "minimum": 5, "enum": [1, 2]},
         {"type": "integer", "maximum": 5, "const": 6},
-        {"anyOf": [{"type": "integer", "maximum": 15}, {"type": "integer", "minimum": 20}]},
-        {"anyOf": [{"type": "integer", "minimum": 1}, {"const": 5}]},
         {"$schema": "http://json-schema.org/draft-04/schema#", "type": "null"},
         {"$schema": "https://example.invalid/schema", "type": "null"},
         {"$schema": 1, "type": "null"},
@@ -421,13 +419,23 @@ def test_schema_validity_across_token_boundaries(schema, document, expected, chu
         {"anyOf": [{"type": "string"}], "type": "string"},
         {"anyOf": [{"type": "string"}], "enum": ["a"]},
         {"anyOf": [{"type": "string"}], "const": "a"},
-        {"anyOf": [{"type": "string", "maxLength": 1}, {"type": "string", "minLength": 3}]},
-        {"anyOf": [{"type": "object"}, {"type": "object"}]},
-        {"anyOf": [{"type": "array"}, {"anyOf": [{"type": "null"}, {"type": "array"}]}]},
-        {"anyOf": [{"enum": ["a"]}, {"type": "string"}]},
-        {"anyOf": [{"const": 1}, {"type": "number"}]},
-        {"anyOf": [{"type": "string"}, {}]},
-        {"oneOf": [{"type": "string"}, {"type": "null"}]},
+        {"oneOf": []},
+        {"oneOf": {"type": "string"}},
+        {"oneOf": [{"type": "string"}, True]},
+        {"oneOf": [{"type": "string"}], "type": "string"},
+        {"oneOf": [{"type": "string"}], "anyOf": [{"type": "string"}]},
+        {"allOf": [{"type": "string"}]},
+        {"type": "string", "discriminator": {"propertyName": "kind"}},
+        {"oneOf": [{"type": "null"}], "discriminator": {"propertyName": "kind"}},
+        {"oneOf": [{"type": "object"}], "discriminator": {"propertyName": "kind"}},
+        {"oneOf": [{"type": ["object", "null"], "properties": {"kind": {"const": "a"}}}],
+         "discriminator": {"propertyName": "kind"}},
+        {"oneOf": [{"type": "object", "properties": {"kind": {"const": "a"}}}], "discriminator": "kind"},
+        {"oneOf": [{"type": "object", "properties": {"kind": {"const": "a"}}}], "discriminator": {}},
+        {"oneOf": [{"type": "object", "properties": {"kind": {"const": "a"}}}],
+         "discriminator": {"propertyName": "kind", "required": True}},
+        {"oneOf": [{"type": "object", "properties": {"kind": {"const": "a"}}, "required": "kind"}],
+         "discriminator": {"propertyName": "kind"}},
         {"const": 1, "type": "string"},
         {"const": 1, "enum": [2, 3]},
         {"const": 1, "enum": []},
@@ -507,6 +515,16 @@ PERSON = {
     "additionalProperties": False,
     "$defs": {"Address": ADDRESS},
 }
+CAT = {"type": "object", "properties": {"kind": {"const": "cat"}, "name": {"type": "string"},
+       "lives": {"type": "integer", "maximum": 9}}, "required": ["kind", "lives"]}
+DOG = {"type": "object", "properties": {"kind": {"const": "dog"}, "name": {"type": "string"},
+       "tricks": {"type": "array", "items": {"type": "string"}}}, "required": ["kind"]}
+PETS = [{"kind": "cat", "lives": 9}, {"lives": 1, "name": "é", "kind": "cat"}, {"kind": "dog"},
+        {"name": "Rex", "tricks": ["sit", ""], "kind": "dog"}, {"kind": "cat"}, {"kind": "dog", "lives": "x"},
+        {"kind": "cat", "lives": 10}, {"kind": "cat", "lives": 1, "tricks": []}, {"kind": "cow"}, {}, None,
+        {"kind": "dog", "tricks": [1]}]
+# Onyx generates only declared properties, so they are closed where values have others.
+CLOSED = [{**CAT, "additionalProperties": False}, {**DOG, "additionalProperties": False}]
 COMPOSED = [
     # One schema, and JSON values to try against it.
     (PERSON, [
@@ -574,6 +592,37 @@ COMPOSED = [
     ({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array",
       "items": {"$ref": "#/$defs/Stars"}, "$defs": {"Stars": {"type": "integer", "minimum": 1, "maximum": 5}}},
      [[], [1, 5], [0], [6], [1, 12]]),
+    # Branches that start the same way are told apart by what follows.
+    ({"anyOf": CLOSED}, PETS),
+    ({"oneOf": CLOSED}, PETS),
+    ({"type": "array", "items": {"anyOf": [*CLOSED, {"type": "null"}]}},
+     [[], PETS[:4], [None, *PETS[2:4], None], *([pet] for pet in PETS)]),
+    ({"anyOf": [{"enum": ["auto", 1]}, {"type": "string", "pattern": "^[0-9]+px$"}]},
+     ["auto", "1px", "12px", "aut", "autos", "px", 1, 2]),
+    ({"anyOf": [{"const": "auto"}, {"type": "string"}]}, ["auto", "au", "", "autos", "x", 1]),
+    ({"anyOf": [{"type": "string", "maxLength": 1}, {"type": "string", "minLength": 3}]},
+     ["", "a", "ab", "abc", "abcd", 1]),
+    ({"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "array", "items": {"type": "string"}}]},
+     [[], [1, 2], ["a", "b"], [1, "b"], ["a", 2], [None]]),
+    ({"type": "array", "items": {"anyOf": [{"type": "array", "items": {"type": "integer"}, "maxItems": 1},
+                                           {"type": "array", "items": {"type": ["integer", "null"]}, "minItems": 2}]}},
+     [[], [[]], [[1], [1, None], []], [[None]], [[1, 2, None]]]),
+    ({"anyOf": [{"type": "integer", "maximum": 15}, {"type": "integer", "minimum": 20}]},
+     [-3, 1, 15, 16, 19, 20, 161, 2]),
+    ({"anyOf": [{"type": "integer", "minimum": 20}, {"const": 5}, {"enum": [5, 51, 3]}]},
+     [5, 51, 3, 20, 500, 4, 35, "5"]),
+    ({"anyOf": [{"const": 1}, {"type": "number", "description": "any"}]}, [1, 12, 1.5, -1, "1"]),
+    ({"anyOf": [{"type": "string"}, {"type": "array", "items": {}}]}, ["a", [1, [None]], {}, 1]),
+    ({"anyOf": [{"type": "object", "properties": {"v": {"anyOf": CLOSED}}, "required": ["v"]},
+                {"type": "object", "properties": {"v": {"anyOf": [CLOSED[0], {"type": "string"}]},
+                                                  "w": {"type": "null"}}, "required": ["w"],
+                 "additionalProperties": False}]},
+     [{"v": pet} for pet in PETS] + [{"w": None}, {"v": PETS[0], "w": None}, {"v": "x", "w": None},
+                                     {"v": "x"}, {"w": None, "v": 1}]),
+    ({"oneOf": [{"type": "string"}, {"type": "null"}, {"enum": [1, 2]}]}, ["", None, 1, 2, 3, []]),
+    ({"oneOf": [{"oneOf": CLOSED}, {"anyOf": [{"type": "boolean"}, {"type": "null"}]}]}, [*PETS, True]),
+    ({"oneOf": [{"type": "integer", "maximum": 5}, {"type": "integer", "exclusiveMinimum": 5}, {"const": "x"}]},
+     [5, 6, -1, 50, "x", 5.5]),
     # A definition nothing refers to imposes nothing.
     ({"type": "null", "$defs": {"Unused": {"not": {}}}}, [None, 1]),
 ]
@@ -761,6 +810,275 @@ def test_pydantic_model_schemas_are_accepted():
         assert not accepts(schema, wrong, 1)
 
 
+def test_pydantic_unions_of_models_are_accepted():
+    from typing import Annotated, Literal, Union
+
+    from pydantic import BaseModel, Field
+
+    class Email(BaseModel):
+        action: Literal["email"]
+        to: str
+        body: str
+
+    class Wait(BaseModel):
+        action: Literal["wait"] = "wait"
+        minutes: int = Field(ge=1, le=60)
+
+    class Stop(BaseModel):
+        action: Literal["stop", "quit"] = "stop"
+        minutes: int = 0
+
+    class Square(BaseModel):
+        shape: Literal["square"]
+        side: float
+
+    class Circle(BaseModel):
+        shape: Literal["circle"]
+        radius: float
+
+    Shape = Annotated[Union[Square, Circle], Field(discriminator="shape")]
+
+    class Plan(BaseModel):
+        steps: list[Annotated[Union[Email, Wait, Stop], Field(discriminator="action")]]
+        fallback: Union[Wait, Email, str, None] = None
+        size: Union[Literal["auto"], int, str]
+        ids: Union[list[int], list[str]]
+        mark: Shape
+
+    schema = Plan.model_json_schema()
+    good = ('{"steps":[{"action":"email","to":"a","body":""},{"minutes":5,"action":"wait"},{"action":"quit"}],'
+            '"fallback":{"to":"b","body":"c","action":"email"},"size":"auto","ids":["x"],'
+            '"mark":{"radius":1.5,"shape":"circle"}}')
+    Plan.model_validate_json(good)
+    Draft202012Validator(schema).validate(json.loads(good))
+    for document in (good, good.replace('"auto"', '"autos"'), good.replace('"auto"', "7"),
+                     good.replace('["x"]', "[1,2]"), good.replace('"action":"email"}', '"action":"email"}')):
+        Plan.model_validate_json(document)
+        assert accepts(schema, document, 1)
+        assert accepts(schema, document)
+    for wrong in (good.replace('"minutes":5', '"minutes":61'), good.replace('["x"]', '["x",1]'),
+                  good.replace('"quit"', '"halt"'), good.replace('"radius"', '"side"'),
+                  good.replace('"action":"email","to":"a",', '"action":"wait","to":"a",')):
+        assert wrong != good
+        assert not accepts(schema, wrong, 1)
+
+    # Pydantic leaves a tag with a default out of "required", yet refuses objects
+    # without it. The schema's oneOf would take this one as a Stop.
+    untagged = good.replace('{"action":"quit"}', '{"minutes":0}')
+    with pytest.raises(ValueError):
+        Plan.model_validate_json(untagged)
+    assert not accepts(schema, untagged, 1)
+
+
+def allowed_after(constraint, tokens):
+    """The tokens a constraint allows after these, or none if it refuses one of them."""
+    state = constraint.init_state()
+    try:
+        for token in tokens:
+            if token not in constraint.get_valid_token_ids(state):
+                return set(), False
+            previous = state
+            state = constraint.advance_state(state, token)
+            constraint.release_state(previous)
+        return set(constraint.get_valid_token_ids(state)), constraint.is_match_state(state)
+    finally:
+        constraint.release_state(state)
+
+
+A_OR_B = {"type": "object", "properties": {"k": {"enum": ["a", "b"]}, "v": {"type": "integer"}}, "required": ["v"]}
+B_OR_C = {"type": "object", "properties": {"k": {"enum": ["b", "c"]}, "v": {"type": ["string", "integer"]}},
+          "required": ["k"]}
+BRANCHES = [
+    (A_OR_B, B_OR_C),
+    (A_OR_B, B_OR_C, {"type": "object"}, {"type": "array", "items": A_OR_B}),
+    ({"type": "array", "items": A_OR_B, "minItems": 1}, {"type": "array", "items": B_OR_C, "maxItems": 2}),
+    ({"type": "string", "pattern": "^a+b?$"}, {"type": "string", "minLength": 2}, {"enum": ["a", "aab", 1]}),
+    ({"type": "integer", "minimum": 12}, {"type": "number"}, {"enum": [1, 12, 120]}),
+    ({"type": "integer", "minimum": -3, "maximum": 12}, {"type": "integer", "minimum": 110}, {"const": 13}),
+    ({"anyOf": [A_OR_B, {"type": "string"}]}, {"anyOf": [B_OR_C, {"type": "null"}]}, {}),
+    ({"type": ["array", "null"], "items": {"type": ["integer", "null"]}},
+     {"type": "array", "items": {"type": "array", "items": {"const": 1}}}),
+]
+
+
+@pytest.mark.parametrize("wrap", [False, True])
+@pytest.mark.parametrize("branches", BRANCHES)
+def test_union_allows_exactly_what_its_branches_allow_one_at_a_time(branches, wrap):
+    vocabulary = [bytes([byte]) for byte in b'{}[],:"abckv0123-.'] + [
+        b'{"', b'":', b'"k":"', b'"v":', b'"a"', b'"b","', b'"}', b'"},{"k', b'],[', b"12", b"1,", b"null", b"[]",
+        b'b"}', b'","v":1', b"}]", b"[[1]", b"1]", b",null", b'[{"k":"b"', b'"aab"',
+    ]
+
+    def compiled(schema):
+        constraint = _rust.GrammarConstraint(vocabulary)
+        if wrap:
+            schema = {"type": "object", "properties": {"kv": schema}, "required": ["kv"]}
+        constraint.compile_json_schema(json.dumps(schema))
+        return constraint
+
+    union = compiled({"anyOf": list(branches)})
+    alone = [compiled(branch) for branch in branches]
+    rng = random.Random(11)
+    shared = 0
+    for _ in range(60):
+        tokens = []
+        for _ in range(14):
+            each = [allowed_after(constraint, tokens) for constraint in alone]
+            expected = set().union(*(allowed for allowed, _ in each))
+            allowed, complete = allowed_after(union, tokens)
+            assert allowed == expected, b"".join(vocabulary[token] for token in tokens)
+            assert complete == any(done for _, done in each)
+            shared += sum(bool(allowed) for allowed, _ in each) > 1
+            if not allowed:
+                break
+            tokens.append(rng.choice(sorted(allowed)))
+    assert shared > 60
+
+
+TAGGED = [{"type": "object", "properties": {"t": {"const": tag}}, "required": ["t"]} for tag in ("a", "b")]
+UNTAGGED = {"type": "object", "properties": {"u": {"type": "string"}}}
+
+
+@pytest.mark.parametrize("left,right,excluded", [
+    (TAGGED[0], TAGGED[1], True),
+    (TAGGED[0], TAGGED[0], False),
+    # One branch requiring the property is enough; neither is not.
+    (TAGGED[0], {**TAGGED[1], "required": []}, True),
+    ({**TAGGED[0], "required": []}, {**TAGGED[1], "required": []}, False),
+    # Objects may have properties a schema does not declare, unless it is closed.
+    (TAGGED[0], UNTAGGED, False),
+    (TAGGED[0], {**UNTAGGED, "additionalProperties": False}, True),
+    ({**TAGGED[0], "additionalProperties": False}, UNTAGGED, False),
+    ({**TAGGED[0], "required": []}, {**UNTAGGED, "additionalProperties": False}, False),
+    ({"type": "object", "properties": {"x": TAGGED[0]}, "required": ["x"]},
+     {"type": "object", "properties": {"x": TAGGED[1]}}, True),
+    ({"type": "object", "properties": {"x": {"type": "string"}}, "required": ["x"]},
+     {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}, True),
+    ({"type": ["object", "null"], "properties": TAGGED[0]["properties"], "required": ["t"]},
+     {"type": ["object", "null"], "properties": TAGGED[1]["properties"], "required": ["t"]}, False),
+    ({"anyOf": TAGGED}, {"type": "object", "properties": {"t": {"const": "c"}}}, True),
+    ({"anyOf": TAGGED}, {"type": "object", "properties": {"t": {"const": "b"}}}, False),
+    ({"type": "string"}, {"type": "null"}, True),
+    ({"type": "string"}, {"type": ["null", "string"]}, False),
+    ({"type": "string"}, {}, False),
+    ({"type": "string", "maxLength": 2}, {"type": "string", "minLength": 3}, True),
+    ({"type": "string", "maxLength": 3}, {"type": "string", "minLength": 3}, False),
+    ({"enum": ["a", "b"]}, {"enum": ["c"]}, True),
+    ({"enum": ["a", "b"]}, {"enum": ["b"]}, False),
+    ({"enum": ["a", 1]}, {"type": "string"}, False),
+    ({"enum": ["a", 1]}, {"type": "string", "minLength": 2}, True),
+    ({"type": "string", "enum": ["a", 1]}, {"type": "integer"}, True),
+    ({"const": {"t": "a"}}, TAGGED[1], True),
+    ({"const": {"t": "a"}}, TAGGED[0], False),
+    ({"type": "integer", "maximum": 4}, {"type": "integer", "minimum": 5}, True),
+    ({"type": "integer", "maximum": 5}, {"type": "integer", "minimum": 5}, False),
+    ({"type": "integer", "maximum": 4}, {"type": "number"}, False),
+    ({"type": "integer"}, {"type": "number"}, False),
+    ({"type": "boolean"}, {"type": "boolean"}, False),
+    ({"type": "boolean"}, {"const": True}, False),
+    ({"type": "array", "maxItems": 1}, {"type": "array", "minItems": 2}, True),
+    ({"type": "array", "items": {"type": "string"}}, {"type": "array", "items": {"type": "null"}}, False),
+    ({"type": "array", "items": {"type": "string"}, "minItems": 1},
+     {"type": "array", "items": {"type": "null"}}, True),
+    ({"type": "array", "minItems": 1}, {"type": "array", "items": {"type": "null"}}, False),
+])
+def test_one_of_branches_must_provably_exclude_each_other(left, right, excluded):
+    for branches in ([left, right], [right, left], [{"oneOf": [left]}, right]):
+        schema = json.dumps({"oneOf": branches})
+        if excluded:
+            _rust.validate_json_schema(schema)
+        else:
+            with pytest.raises(ValueError, match="could both match"):
+                _rust.validate_json_schema(schema)
+    _rust.validate_json_schema(json.dumps({"anyOf": [left, right]}))
+
+
+@pytest.mark.parametrize("left,right,same", [
+    ("1", "1.0", True), ("1", "10e-1", True), ("100", "1E+2", True), ("0", "-0.0e5", True), ("0.5", "5e-1", True),
+    ("1", "-1", False), ("1", "10", False), ("1.5", "15", False), ("12", "102", False), ("0.1", "0.10000000000000000001", False),
+    ("1e99999999999999999999", "0", False), ("[1,{\"a\":2}]", "[1.0,{\"a\":2e0}]", True), ("[1]", "[1,1]", False),
+    ('{"a":1}', '{"b":1}', False), ('"1"', "1", False), ("true", "1", False),
+])
+def test_one_of_compares_numbers_by_value(left, right, same):
+    schema = '{"oneOf":[{"const":%s},{"const":%s}]}' % (left, right)
+    if same:
+        with pytest.raises(ValueError, match="could both match"):
+            _rust.validate_json_schema(schema)
+    else:
+        _rust.validate_json_schema(schema)
+    if same:
+        _rust.validate_json_output('{"const":%s}' % left, right)
+    else:
+        with pytest.raises(ValueError, match="does not satisfy"):
+            _rust.validate_json_output('{"const":%s}' % left, right)
+
+
+def test_discriminator_requires_its_property_in_every_branch():
+    optional = [{**branch, "required": []} for branch in CLOSED]
+    schema = {"oneOf": optional, "discriminator": {"propertyName": "kind", "mapping": {"cat": "#/$defs/Cat"}}}
+    assert accepts(schema, '{"kind":"dog"}', 1)
+    assert not accepts(schema, '{"name":"x"}', 1)
+    assert not accepts(schema, "{}", 1)
+    nested = {"oneOf": [schema, {"type": "object", "properties": {"kind": {"const": "cow"}}}],
+              "discriminator": {"propertyName": "kind"}}
+    assert accepts(nested, '{"kind":"cow"}', 1)
+    assert accepts(nested, '{"kind":"cat"}', 1)
+    assert not accepts(nested, "{}", 1)
+    plain = {**nested, "oneOf": [{"anyOf": optional}, nested["oneOf"][1]]}
+    assert accepts(plain, '{"kind":"cat"}', 1)
+    assert not accepts(plain, "{}", 1)
+    with pytest.raises(ValueError, match="must be an object that declares the discriminator 'size'"):
+        _rust.validate_json_schema(json.dumps({"oneOf": optional, "discriminator": {"propertyName": "size"}}))
+    # A definition keeps its own rules where no discriminator applies.
+    shared = {"type": "object", "properties": {
+        "plain": {"$ref": "#/$defs/Cat"},
+        "tagged": {"anyOf": [{"$ref": "#/$defs/Cat"}], "discriminator": {"propertyName": "kind"}}},
+        "$defs": {"Cat": optional[0]}}
+    assert accepts(shared, '{"plain":{}}', 1)
+    assert not accepts(shared, '{"tagged":{}}', 1)
+
+
+def test_branches_followed_at_once_are_limited():
+    def tagged(count):
+        return [{"type": "object", "properties": {"n": {"type": "string"}, "k": {"const": index}}}
+                for index in range(count)]
+
+    assert accepts({"anyOf": tagged(64)}, '{"n":"x","k":63}', 1)
+    half = {"type": "object", "properties": {"x": {"anyOf": tagged(32)}}}
+    _rust.validate_json_schema(json.dumps({"anyOf": [half, half]}))
+    for schema in ({"anyOf": tagged(65)}, {"type": "array", "items": {"anyOf": tagged(65)}},
+                   {"anyOf": [half, half, {"type": "object"}]},
+                   {"anyOf": [{"type": "array", "items": half}, {"type": "array", "items": {"anyOf": tagged(33)}}]}):
+        with pytest.raises(ValueError, match="more than 64 anyOf branches can start the same way"):
+            _rust.validate_json_schema(json.dumps(schema))
+    # Fixed values are parsed as one branch, and other kinds never overlap.
+    _rust.validate_json_schema(json.dumps({"anyOf": [{"const": index} for index in range(2000)]}))
+    _rust.validate_json_schema(json.dumps({"anyOf": [*tagged(64), {"type": "string"}, {"type": "null"}]}))
+    # Nor do unions that follow one another add up.
+    _rust.validate_json_schema(json.dumps({"type": "object", "properties": {
+        f"p{index}": {"anyOf": tagged(40)} for index in range(4)}}))
+    with pytest.raises(ValueError, match="more than 1000 branches"):
+        _rust.validate_json_schema(json.dumps({"oneOf": [{"const": index} for index in range(1001)]}))
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_readings_that_become_equal_are_followed_as_one(chunk_size):
+    # Every item fits both branches. Followed apart, they would double at each one.
+    item = {"anyOf": [{"type": "array", "items": {"type": "integer"}},
+                      {"type": "array", "items": {"type": "string"}}]}
+    assert accepts({"type": "array", "items": item}, "[" + ",".join(["[]"] * 40) + "]", chunk_size)
+    assert accepts({"type": "array", "items": {"anyOf": [{"const": 1}, {"type": "integer"}]}},
+                   "[" + ",".join(["1"] * 40) + "]", chunk_size)
+
+
+def test_proving_exclusion_stays_quick_for_deep_schemas():
+    schema = {"type": "null"}
+    for _ in range(40):
+        schema = {"type": "object", "properties": {"x": schema, "y": {"type": "null"}}, "required": ["x", "y"]}
+    with pytest.raises(ValueError, match="could both match"):
+        _rust.validate_json_schema(json.dumps({"oneOf": [schema, schema]}))
+
+
 def test_references_that_expand_without_bound_are_rejected():
     doubling = {f"d{index}": {"type": "object", "properties": {
         side: {"$ref": f"#/$defs/d{index + 1}"} for side in ("l", "r")}} for index in range(40)}
@@ -800,8 +1118,9 @@ def test_errors_name_the_place_that_uses_a_reference():
               "$defs": {"Age": {"type": "integer", "multipleOf": 2}}}
     with pytest.raises(ValueError, match=r"\$\.properties\[\"age\"\]: unsupported keyword 'multipleOf'"):
         _rust.validate_json_schema(json.dumps(schema))
-    with pytest.raises(ValueError, match=r"more than one can start with '\{'"):
-        _rust.validate_json_schema('{"anyOf":[{"type":"object"},{"type":"object"}]}')
+    with pytest.raises(ValueError, match=r"\$\.items: oneOf branches 0 and 2 could both match"):
+        _rust.validate_json_schema(
+            '{"type":"array","items":{"oneOf":[{"type":"object"},{"type":"null"},{"type":"object"}]}}')
     with pytest.raises(ValueError, match="recursive"):
         _rust.validate_json_schema(
             '{"$ref":"#/$defs/A","$defs":{"A":{"type":"array","items":{"$ref":"#/$defs/A"}}}}')

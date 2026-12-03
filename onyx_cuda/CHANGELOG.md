@@ -5,10 +5,12 @@
 ### Features
 
 - JSON Schemas now accept `$ref` to definitions in `$defs` or `definitions`,
-  `const`, and `anyOf` whose branches start with different characters. Pydantic
-  models with nested models, optional fields, enums, and single-value literals
-  previously returned HTTP 400. Recursive definitions, and branches that could
-  start the same way, still do. `docs/api.md` lists the rules.
+  `const`, and `anyOf`. Pydantic models with nested models, optional fields,
+  enums, and single-value literals previously returned HTTP 400. Recursive
+  definitions still do. `docs/api.md` lists the rules.
+- Choices between similar values, such as two kinds of object, are now accepted
+  as `anyOf`, or as `oneOf` if its branches exclude each other. This includes
+  Pydantic unions of models, with or without a discriminator.
 - Whole numbers now accept `minimum`, `maximum`, `exclusiveMinimum`, and
   `exclusiveMaximum`. Ranges on `number` still return HTTP 400.
 - A schema may name its dialect with `$schema`, as schemas made by Zod do, if it
@@ -23,6 +25,8 @@
 
 ### Changes
 
+- Finding the tokens a JSON Schema allows is faster where it allows few of them,
+  such as after a value: about 1 ms instead of 20 ms in two measured cases.
 - An omitted `max_tokens` now shrinks to the room a long prompt leaves.
   Before, a prompt longer than the context limit minus 1024 tokens returned
   HTTP 422 even though the client had not asked for 1024 tokens. A
