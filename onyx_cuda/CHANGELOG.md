@@ -35,6 +35,16 @@
   the choice. Every greedy choice is the same, and each one used to cost a
   full generation. Usage still counts the tokens of every choice.
 
+### Validation
+
+- The full suite passed all 1339 tests on a Linux RTX 2080 Ti (22 GiB) on
+  December 7, 2026, with 57 native Rust tests.
+- The benchmark gave 1.478x over target-only with graph recovery and 1.356x
+  with scalar recovery, against 1.492x and 1.370x on September 28. Every
+  output matched target-only. JSON cases were 2.146x, up from 2.112x. The other
+  categories were about 1-2% lower, including ones these changes do not touch;
+  other work on the machine used about one CPU core during the run.
+
 ## 0.1.3 - 2026-10-15
 
 A fix for schema strings that could end generation with an error partway
