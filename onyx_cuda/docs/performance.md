@@ -3,9 +3,9 @@
 The [README](../README.md#measured-performance) summarizes these results. This
 page gives the method, both recovery modes, earlier measurements, and validation.
 
-## Latest comparison
+## September 28 comparison
 
-On a Linux RTX 2080 Ti reporting 22 GiB, the latest September 28, 2026 comparison
+On a Linux RTX 2080 Ti reporting 22 GiB, the September 28, 2026 comparison
 covered 48 cases with one warmup and three measured runs per mode. Aggregates sum
 per-case median generation times, excluding model loading and graph setup:
 
@@ -38,6 +38,14 @@ the tested cases and do not guarantee a speedup for every request.
 Every output in every mode matched target-only tokens and finish reasons. Nine
 cases remain slower than target-only: six with very short outputs (at most 21 ms
 slower) and three longer requests that needed numerical recovery.
+
+## December 7 rerun
+
+On December 7 the same benchmark, run with the 0.2.0 code, measured 1.478x with
+graph recovery and 1.356x with scalar recovery, and every output again matched
+target-only. JSON cases measured 2.146x, up from 2.112x. Every other category
+was about 1-2% lower than on September 28, including ones the 0.2.0 changes do
+not touch; other work on the machine used about one CPU core during the run.
 
 ## Earlier measurements
 
@@ -77,7 +85,7 @@ does not apply to constrained requests.
 
 ## Validation
 
-On October 15 the full CUDA suite passed all 916 tests with gamma 3, draft graphs,
+On December 7 the full CUDA suite passed all 1339 tests with gamma 3, draft graphs,
 and default graph recovery. September 22 checks matched full logits and KV
 caches bitwise through 8192 tokens with graph recovery, and the API completed a
 4096-prompt/4096-output capacity test. If a graph block still exhausts GPU

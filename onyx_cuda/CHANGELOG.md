@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 - 2026-12-07
+
+Wider JSON Schema support: Pydantic models with nested models, optional
+fields, literals, and unions, whole-number ranges, and `$schema` are now
+accepted. An omitted `max_tokens` now fits a long prompt, and a greedy request
+with `n` above 1 generates once. Models and request fields are unchanged.
 
 ### Features
 
@@ -44,6 +49,31 @@
   output matched target-only. JSON cases were 2.146x, up from 2.112x. The other
   categories were about 1-2% lower, including ones these changes do not touch;
   other work on the machine used about one CPU core during the run.
+
+### Known limitations
+
+- The default model pair needs about 22 GiB of VRAM. Quantization and CPU or
+  disk offload are not supported.
+- Graph recovery is qualified only on a Linux RTX 2080 Ti; elsewhere it falls
+  back to scalar recovery. Draft graphs have not been validated on a Windows GPU.
+- Positive temperature samples from the target alone, without speculation.
+- The API is not a drop-in OpenAI replacement: unsupported request fields
+  return HTTP 422. `docs/api.md` lists the accepted fields.
+- JSON Schema support is a subset. `format`, `allOf`, `multipleOf`, ranges on
+  `number`, recursive definitions, and `additionalProperties` schemas, as in a
+  typed Pydantic `dict`, return HTTP 400. Generated objects contain only
+  declared properties, so an untyped `dict` field is always `{}`.
+  `docs/api.md` lists the rules.
+- A `regex` uses Rust regex syntax, in which `\d` and `\w` also match non-ASCII
+  digits and letters. A schema `pattern` accepts a portable subset, listed in
+  `docs/api.md`, with ASCII `\d` and `\w` as JSON Schema specifies. Neither
+  supports lookaround or backreferences; they return HTTP 400.
+- One inference worker serves trusted local clients; there is no
+  authentication.
+- The `/demo` page loads its fonts from Google Fonts and falls back to system
+  fonts offline.
+- No prebuilt wheels are published. Source builds need Rust, plus the MSVC
+  toolchain on Windows.
 
 ## 0.1.3 - 2026-10-15
 
