@@ -155,7 +155,9 @@ impl<'a> Resolver<'a> {
         if let Some(constant) = object.get("const") {
             let listed = match object.get("enum") {
                 None => true,
-                Some(values) => values.as_array().is_some_and(|v| v.contains(constant)),
+                Some(values) => values
+                    .as_array()
+                    .is_some_and(|v| v.iter().any(|listed| same_value(listed, constant))),
             };
             if !listed {
                 return Err(invalid(path, "const is not one of the enum values"));
@@ -365,12 +367,21 @@ fn integer_value(number: &serde_json::Number) -> i128 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassState {
+    Outside,
+    Start,
+    AfterNegation,
+    Inside,
+}
+
 /// Restrict patterns to a portable subset, with JSON Schema's search semantics.
 pub fn schema_pattern(pattern: &str) -> Result<String, ConstraintError> {
     let mut normalized = String::new();
     let mut chars = pattern.chars().peekable();
-    let mut in_class = false;
+    let mut class = ClassState::Outside;
     while let Some(ch) = chars.next() {
+        let in_class = class != ClassState::Outside;
         match ch {
             '\\' => {
                 let escaped = chars
@@ -398,6 +409,9 @@ pub fn schema_pattern(pattern: &str) -> Result<String, ConstraintError> {
                         ))
                     }
                 }
+                if in_class {
+                    class = ClassState::Inside;
+                }
             }
             '[' if in_class => {
                 return Err(invalid(
@@ -406,11 +420,21 @@ pub fn schema_pattern(pattern: &str) -> Result<String, ConstraintError> {
                 ))
             }
             '[' => {
-                in_class = true;
+                class = ClassState::Start;
                 normalized.push(ch);
             }
-            ']' => {
-                in_class = false;
+            '^' if class == ClassState::Start => {
+                class = ClassState::AfterNegation;
+                normalized.push(ch);
+            }
+            ']' if matches!(class, ClassState::Start | ClassState::AfterNegation) => {
+                return Err(invalid(
+                    "pattern",
+                    "unescaped ] at start of character class is unsupported",
+                ));
+            }
+            ']' if in_class => {
+                class = ClassState::Outside;
                 normalized.push(ch);
             }
             '&' | '-' | '~' if in_class && chars.peek() == Some(&ch) => {
@@ -419,7 +443,7 @@ pub fn schema_pattern(pattern: &str) -> Result<String, ConstraintError> {
                     "character class set operations are unsupported",
                 ));
             }
-            '(' if chars.peek() == Some(&'?') => {
+            '(' if !in_class && chars.peek() == Some(&'?') => {
                 chars.next();
                 if chars.next() != Some(':') {
                     return Err(invalid(
@@ -430,7 +454,12 @@ pub fn schema_pattern(pattern: &str) -> Result<String, ConstraintError> {
                 normalized.push_str("(?:");
             }
             '.' if !in_class => normalized.push_str("[^\\n\\r\\u{2028}\\u{2029}]"),
-            _ => normalized.push(ch),
+            _ => {
+                if in_class {
+                    class = ClassState::Inside;
+                }
+                normalized.push(ch);
+            }
         }
     }
     regex::Regex::new(&normalized)
@@ -631,7 +660,7 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
         if values
             .iter()
             .enumerate()
-            .any(|(i, value)| values[..i].contains(value))
+            .any(|(i, value)| values[..i].iter().any(|prior| same_value(prior, value)))
         {
             return Err(invalid(path, "enum values must be unique"));
         }
@@ -1359,6 +1388,78 @@ mod tests {
         ] {
             assert_eq!(value_matches_schema(&value, &one_of), one, "{value}");
             assert_eq!(value_matches_schema(&value, &any_of), any, "{value}");
+        }
+    }
+
+    #[test]
+    fn test_schema_pattern_character_class_edges() {
+        // `(?` inside a character class is literal characters, not a group opener.
+        for pattern in ["^[(?]+$", "^[^(?]+$", "^[a(?=)]+$", "^[(?:]+$"] {
+            let normalized = schema_pattern(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            assert_eq!(normalized, pattern);
+        }
+        // A group modifier outside a class after a class containing `(?` is still rejected.
+        let err = schema_pattern("[(?:](?i)a").unwrap_err().to_string();
+        assert!(err.contains("noncapturing groups are supported"), "{err}");
+
+        // Unescaped leading `]` disagrees between ECMA-262 (empty class) and Rust regex.
+        for pattern in ["[]", "[^]", "[]a]", "[^]a]", "[].]", "[]a-z&&[^x]]"] {
+            let err = schema_pattern(pattern)
+                .err()
+                .unwrap_or_else(|| panic!("{pattern} should be rejected"))
+                .to_string();
+            assert!(err.contains("start of character class"), "{pattern}: {err}");
+        }
+
+        // Escaped `\]` at class start, negated caret, and leading hyphen stay portable.
+        for (pattern, matches, rejects) in [
+            (r"^[\]a]$", vec!["]", "a"], vec!["b", ""]),
+            (r"^[^\]a]$", vec!["b", "["], vec!["]", "a"]),
+            ("^[^^]$", vec!["a"], vec!["^"]),
+            ("^[-a]$", vec!["-", "a"], vec!["b"]),
+        ] {
+            let normalized = schema_pattern(pattern).unwrap_or_else(|e| panic!("{pattern}: {e}"));
+            let re = regex::Regex::new(&normalized).unwrap();
+            for text in matches {
+                assert!(re.is_match(text), "{pattern} should match {text:?}");
+            }
+            for text in rejects {
+                assert!(!re.is_match(text), "{pattern} should reject {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_const_and_enum_compare_numbers_by_value() {
+        for raw in [
+            r#"{"const": 1, "enum": [1.0, 2]}"#,
+            r#"{"const": 1.0, "enum": [1, 2]}"#,
+            r#"{"const": 0, "enum": [-0.0, 1]}"#,
+            r#"{"const": 10, "enum": [1e1, 20]}"#,
+            r#"{"const": {"a": 1}, "enum": [{"a": 1.0}, {"a": 2}]}"#,
+            r#"{"enum": [1, "1", true]}"#,
+        ] {
+            let schema: Value = serde_json::from_str(raw).unwrap();
+            prepare_schema(&schema).unwrap_or_else(|e| panic!("{raw}: {e}"));
+        }
+
+        let missing: Value = serde_json::from_str(r#"{"const": 1, "enum": [2, 3]}"#).unwrap();
+        let err = prepare_schema(&missing).unwrap_err().to_string();
+        assert!(err.contains("const is not one of the enum values"), "{err}");
+
+        for raw in [
+            r#"{"enum": [1, 1.0]}"#,
+            r#"{"enum": [0, -0.0]}"#,
+            r#"{"enum": [10, 1e1]}"#,
+            r#"{"enum": [[1], [1.0]]}"#,
+            r#"{"enum": [{"a": 1}, {"a": 1.0}]}"#,
+        ] {
+            let schema: Value = serde_json::from_str(raw).unwrap();
+            let err = prepare_schema(&schema)
+                .err()
+                .unwrap_or_else(|| panic!("{raw} should fail uniqueness"))
+                .to_string();
+            assert!(err.contains("enum values must be unique"), "{raw}: {err}");
         }
     }
 }

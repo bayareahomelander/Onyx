@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::constraint::{ConstraintEngine, ConstraintError, ScanKey};
 use crate::schema::{
-    resolve_schema, IntegerRange, PropertyBlueprint, SchemaBlueprint, SchemaType,
+    prepare_schema, IntegerRange, PropertyBlueprint, SchemaBlueprint, SchemaType,
 };
 use crate::regex_engine::StringPattern;
 
@@ -634,7 +634,6 @@ enum TokenCheck {
 pub struct JsonEngine {
     vocab: Arc<Vec<Vec<u8>>>,
     vocab_size: usize,
-    root_blueprint: Arc<SchemaBlueprint>,
     root_value_blueprint: Arc<PropertyBlueprint>,
     schema: Arc<Value>,
     output: Vec<u8>,
@@ -648,9 +647,7 @@ impl JsonEngine {
         let schema: Value = serde_json::from_str(schema_str).map_err(|e| {
             ConstraintError::CompilationError(format!("Invalid JSON schema: {}", e))
         })?;
-        let schema = resolve_schema(&schema)?;
-
-        let root_blueprint = Arc::new(SchemaBlueprint::from_value(&schema)?);
+        let schema = prepare_schema(&schema)?;
         let root_value_blueprint = Arc::new(PropertyBlueprint::from_value("_root", &schema));
 
         let vocab_size = vocabulary.len();
@@ -658,7 +655,6 @@ impl JsonEngine {
         Ok(JsonEngine {
             vocab: Arc::new(vocabulary),
             vocab_size,
-            root_blueprint,
             root_value_blueprint,
             schema: Arc::new(schema),
             output: Vec::new(),
@@ -1503,7 +1499,6 @@ impl ConstraintEngine for JsonEngine {
         Box::new(JsonEngine {
             vocab: Arc::clone(&self.vocab),
             vocab_size: self.vocab_size,
-            root_blueprint: Arc::clone(&self.root_blueprint),
             root_value_blueprint: Arc::clone(&self.root_value_blueprint),
             schema: Arc::clone(&self.schema),
             output: self.output.clone(),
@@ -2648,5 +2643,39 @@ mod tests {
             assert_eq!(accepts_complete(NUMBER, doc), is_number, "number {doc}");
             assert_eq!(accepts_complete(INTEGER, doc), is_integer, "integer {doc}");
         }
+    }
+
+    #[test]
+    fn test_pattern_character_class_edges_through_engine() {
+        let group_chars = r#"{"type":"string","pattern":"^[(?]+$"}"#;
+        assert!(accepts_complete(group_chars, r#""(?""#));
+        assert_eq!(rejected_at(group_chars, r#""a""#), Some(1));
+
+        let escaped_bracket = r#"{"type":"string","pattern":"^[\\]a]+$"}"#;
+        assert!(accepts_complete(escaped_bracket, r#""]a""#));
+        assert_eq!(rejected_at(escaped_bracket, r#""b""#), Some(1));
+
+        for pattern in ["[]a]", "[^]a]", "[].]"] {
+            let schema = serde_json::json!({"type": "string", "pattern": pattern}).to_string();
+            let err = JsonEngine::new(vec![b"\"".to_vec()], &schema)
+                .err()
+                .unwrap_or_else(|| panic!("{pattern} should fail to compile"))
+                .to_string();
+            assert!(err.contains("start of character class"), "{pattern}: {err}");
+        }
+    }
+
+    #[test]
+    fn test_const_and_enum_numeric_equality_through_engine() {
+        let const_in_enum = r#"{"const":1,"enum":[1.0,2]}"#;
+        assert!(accepts_complete(const_in_enum, "1"));
+        assert_eq!(rejected_at(const_in_enum, "2"), Some(0));
+
+        let dup_enum = r#"{"enum":[1,1.0]}"#;
+        let err = JsonEngine::new(vec![b"1".to_vec()], dup_enum)
+            .err()
+            .expect("duplicate numeric enum must be rejected")
+            .to_string();
+        assert!(err.contains("enum values must be unique"), "{err}");
     }
 }
