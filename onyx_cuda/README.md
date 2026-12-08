@@ -152,9 +152,9 @@ file, the page plays recorded sample runs instead.
 
 ```text
 src/onyx_cuda/  CUDA inference, token selection, and API
-rust/          Native regex and JSON Schema engine
-tests/         Unit, API, and real-GPU tests
-docs/          API reference and performance details
+rust/           PyO3 bindings over the shared ../crates/onyx-grammar engine
+tests/          Unit, API, and real-GPU tests
+docs/           API reference and performance details
 ```
 
 ## License

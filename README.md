@@ -7,7 +7,7 @@ chat-completions API, streaming, and grammar-aware speculative decoding.
 See the [CUDA demo videos](onyx_cuda/README.md#demo) of Qwen3-8B alone racing
 Onyx on the same prompts, with identical output.
 
-There are two independent implementations:
+There are two independent Python packages sharing one Rust grammar engine:
 
 | Platform | Runtime | Setup |
 | --- | --- | --- |
@@ -115,11 +115,12 @@ workload; these figures do not establish a general adaptive advantage.
 ## Repository structure
 
 ```text
-onyx/          Apple Silicon inference and API
-rust/          Apple Silicon package's native grammar engine
-examples/      Python usage examples
-tests/         Apple Silicon tests
-onyx_cuda/     NVIDIA CUDA package: Python source, native engine, tests, and build tools
+crates/onyx-grammar/  Shared pure-Rust regex and JSON Schema grammar engine
+onyx/                 Apple Silicon inference and API
+rust/                 Apple Silicon package's PyO3 bindings over onyx-grammar
+examples/             Python usage examples
+tests/                Apple Silicon tests
+onyx_cuda/            NVIDIA CUDA package: Python source, PyO3 bindings, tests, and docs
 ```
 
 ## License
