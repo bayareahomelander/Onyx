@@ -2,17 +2,16 @@
 name = "onyx_cuda_rust"
 version = "0.2.0"
 edition = "2021"
+description = "PyO3 native bindings for Onyx CUDA"
+license = "MIT"
 
 [lib]
-name = "_rust"
+name = "onyx_cuda_rust"
 crate-type = ["cdylib", "rlib"]
 
 [features]
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
+onyx-grammar = { path = "../../crates/onyx-grammar" }
 pyo3 = "0.22"
-regex = "1"
-regex-syntax = "0.8"
-regex-automata = { version = "0.4", features = ["dfa", "dfa-build", "dfa-search", "syntax"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }

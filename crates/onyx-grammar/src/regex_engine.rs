@@ -674,4 +674,30 @@ mod tests {
         let engine = RegexEngine::new(vocab, "(?:a|b$c)").unwrap();
         assert_eq!(engine.get_valid_tokens(), vec![0]);
     }
+
+    #[test]
+    fn test_exponential_regex_is_rejected() {
+        let error = RegexEngine::new(make_test_vocab(), "(a|b)*a(a|b){24}")
+            .err()
+            .expect("an exponential DFA must be rejected");
+        assert!(error.to_string().contains("size limit"), "{error}");
+    }
+
+    #[test]
+    fn test_complete_match_rejects_trailing_bytes_in_same_token() {
+        let vocab = vec![
+            b"ABC-123".to_vec(),
+            b"5.".to_vec(),
+            b"5".to_vec(),
+            b".".to_vec(),
+        ];
+        let mut engine = RegexEngine::new(vocab, "[A-Z]{3}-[0-9]{4}").unwrap();
+
+        engine.advance(0).unwrap(); // "ABC-123"
+        assert_eq!(engine.get_valid_tokens(), vec![2]);
+
+        engine.advance(2).unwrap(); // "5"
+        assert!(engine.is_finished());
+        assert!(engine.get_valid_tokens().is_empty());
+    }
 }

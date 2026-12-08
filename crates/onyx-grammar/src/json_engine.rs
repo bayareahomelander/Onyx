@@ -7,15 +7,17 @@
 use regex_automata::dfa::Automaton;
 use regex_automata::util::primitives::StateID;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use crate::constraint::{ConstraintEngine, ConstraintError};
+use crate::constraint::{ConstraintEngine, ConstraintError, ScanKey};
+use crate::schema::{
+    resolve_schema, IntegerRange, PropertyBlueprint, SchemaBlueprint, SchemaType,
+};
 use crate::regex_engine::StringPattern;
-use crate::schema::{PropertyBlueprint, SchemaBlueprint, SchemaType};
 
 /// syntax state within an object scope
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ObjectSyntaxState {
     /// expecting '"' to start a key or '}' for empty/end
     ExpectKeyOrEnd,
@@ -31,35 +33,26 @@ pub enum ObjectSyntaxState {
     ExpectCommaOrEnd,
 }
 
-/// one byte of a json string: a decoded character, part of an unfinished
-/// escape or UTF-8 sequence, or the closing quote
+/// A decoded JSON character, an unfinished escape/UTF-8 sequence, or a closing quote.
 enum StringStep {
     Pending,
     Character(char),
     End,
 }
 
-/// state for parsing a json string value
 #[derive(Debug, Clone)]
 pub struct StringState {
-    /// bytes of an unfinished escape or UTF-8 sequence
     pending: Vec<u8>,
-    /// compiled pattern with its length limits
     pattern: Option<Arc<StringPattern>>,
-    /// current dfa state
     dfa_state: Option<StateID>,
-    /// unicode characters decoded so far
     char_count: usize,
-    /// min chars required
     min_length: Option<usize>,
-    /// max chars allowed
     max_length: Option<usize>,
 }
 
 impl StringState {
-    /// new string state with opening quote seen
     pub fn new_started() -> Self {
-        StringState {
+        Self {
             pending: Vec::new(),
             pattern: None,
             dfa_state: None,
@@ -69,50 +62,70 @@ impl StringState {
         }
     }
 
-    /// string state with pattern and length constraints
     pub fn with_pattern_and_constraints(
-        pattern: Option<&Arc<StringPattern>>,
-        min_len: Option<usize>,
-        max_len: Option<usize>,
+        pattern: Option<Arc<StringPattern>>,
+        min_length: Option<usize>,
+        max_length: Option<usize>,
     ) -> Self {
-        StringState {
-            pattern: pattern.cloned(),
-            dfa_state: pattern.map(|p| p.initial_state),
-            min_length: min_len,
-            max_length: max_len,
-            ..StringState::new_started()
+        let mut state = Self::new_started();
+        if let Some(pattern) = pattern {
+            state.dfa_state = Some(pattern.initial_state);
+            state.pattern = Some(pattern);
+        }
+        state.min_length = min_length;
+        state.max_length = max_length;
+        state
+    }
+
+    /// Without a maximum length, the count matters only until it reaches the
+    /// minimum length; scan-cache keys drop the rest.
+    fn canonicalize_count(&mut self) {
+        if self.max_length.is_none() {
+            self.char_count = self.char_count.min(self.min_length.unwrap_or(0));
         }
     }
 
-    /// decode one byte of the string's JSON text; None when it is not valid
-    /// JSON: a raw control character, invalid UTF-8, or a bad escape.
+    fn same_state(&self, other: &Self) -> bool {
+        self.pending == other.pending
+            && same_arc(&self.pattern, &other.pattern)
+            && self.dfa_state == other.dfa_state
+            && self.char_count == other.char_count
+            && self.min_length == other.min_length
+            && self.max_length == other.max_length
+    }
+
+    fn hash_state<H: Hasher>(&self, state: &mut H) {
+        self.pending.hash(state);
+        self.pattern.as_ref().map(Arc::as_ptr).hash(state);
+        self.dfa_state.map(|id| id.as_u32()).hash(state);
+        (self.char_count, self.min_length, self.max_length).hash(state);
+    }
+
     fn decode_byte(&mut self, byte: u8) -> Option<StringStep> {
         if self.pending.is_empty() {
-            return match byte {
-                b'"' => Some(StringStep::End),
+            match byte {
+                b'"' => return Some(StringStep::End),
                 b'\\' | 0xc2..=0xf4 => {
                     self.pending.push(byte);
-                    Some(StringStep::Pending)
+                    return Some(StringStep::Pending);
                 }
-                0x20..=0x7f => Some(StringStep::Character(byte as char)),
-                _ => None,
-            };
+                0x20..=0x7f => return Some(StringStep::Character(byte as char)),
+                _ => return None,
+            }
         }
         self.pending.push(byte);
         let character = if self.pending[0] == b'\\' {
             match self.pending.len() {
                 2 => match byte {
                     b'"' | b'\\' | b'/' => byte as char,
-                    b'b' => '\x08',
-                    b'f' => '\x0c',
+                    b'b' => '\u{8}',
+                    b'f' => '\u{c}',
                     b'n' => '\n',
                     b'r' => '\r',
                     b't' => '\t',
                     b'u' => return Some(StringStep::Pending),
                     _ => return None,
                 },
-                // the hex digits of one Unicode escape, or of a surrogate
-                // pair's second escape
                 3..=6 | 9..=12 => {
                     if !byte.is_ascii_hexdigit() {
                         return None;
@@ -121,19 +134,26 @@ impl StringState {
                     if length != 6 && length != 12 {
                         return Some(StringStep::Pending);
                     }
-                    let first = hex_value(&self.pending[2..6]);
+                    let first =
+                        u16::from_str_radix(std::str::from_utf8(&self.pending[2..6]).ok()?, 16)
+                            .ok()?;
                     if length == 6 {
-                        // a high surrogate waits for its low surrogate
                         if (0xd800..=0xdbff).contains(&first) {
                             return Some(StringStep::Pending);
                         }
-                        char::from_u32(first)?
+                        char::from_u32(first as u32)?
                     } else {
-                        let second = hex_value(&self.pending[8..12]);
+                        let second = u16::from_str_radix(
+                            std::str::from_utf8(&self.pending[8..12]).ok()?,
+                            16,
+                        )
+                        .ok()?;
                         if !(0xdc00..=0xdfff).contains(&second) {
                             return None;
                         }
-                        char::from_u32(0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00))?
+                        char::from_u32(
+                            0x10000 + (((first as u32) - 0xd800) << 10) + (second as u32) - 0xdc00,
+                        )?
                     }
                 }
                 7 if byte == b'\\' => return Some(StringStep::Pending),
@@ -151,73 +171,8 @@ impl StringState {
         Some(StringStep::Character(character))
     }
 
-    /// scalar ranges this unfinished escape or UTF-8 sequence can still
-    /// encode; empty when it can encode none, such as a lone low surrogate.
-    fn pending_character_ranges(&self) -> Vec<(u32, u32)> {
-        fn hex_range(digits: &[u8]) -> (u32, u32) {
-            let bits = 4 * (4 - digits.len() as u32);
-            let prefix = hex_value(digits) << bits;
-            (prefix, prefix | ((1 << bits) - 1))
-        }
-
-        if self.pending[0] != b'\\' {
-            let (width, mask, minimum) = match self.pending[0] {
-                0xc2..=0xdf => (2, 0x1f, 0x80),
-                0xe0..=0xef => (3, 0x0f, 0x800),
-                _ => (4, 0x07, 0x10000),
-            };
-            let prefix = self.pending[1..]
-                .iter()
-                .fold((self.pending[0] & mask) as u32, |value, &byte| {
-                    (value << 6) | (byte & 0x3f) as u32
-                });
-            let bits = 6 * (width - self.pending.len() as u32);
-            let low = prefix << bits;
-            return vec![(low.max(minimum), (low | ((1 << bits) - 1)).min(0x10ffff))];
-        }
-        // a lone backslash can still begin a Unicode escape for any scalar.
-        if self.pending.len() <= 2 {
-            return vec![(0, 0x10ffff)];
-        }
-        let mut ranges = Vec::new();
-        if self.pending.len() < 6 {
-            let (low, high) = hex_range(&self.pending[2..]);
-            ranges.push((low, high.min(0xd7ff)));
-            ranges.push((low.max(0xe000), high));
-            // high surrogates stand for the supplementary planes.
-            let (first, last) = (low.max(0xd800), high.min(0xdbff));
-            if first <= last {
-                ranges.push((
-                    0x10000 + ((first - 0xd800) << 10),
-                    0x10000 + ((last - 0xd800) << 10) + 0x3ff,
-                ));
-            }
-        } else {
-            // a complete high surrogate, then its low surrogate's prefix
-            let high = hex_value(&self.pending[2..6]);
-            let (low_first, low_last) = hex_range(self.pending.get(8..).unwrap_or_default());
-            let (first, last) = (low_first.max(0xdc00), low_last.min(0xdfff));
-            let base = 0x10000 + ((high - 0xd800) << 10);
-            ranges.push((base + first - 0xdc00, base + last - 0xdc00));
-        }
-        ranges.retain(|&(low, high)| low <= high);
-        ranges
-    }
-
-    /// whether this unfinished character can still become one after which
-    /// the pattern can close at an allowed length.
-    fn can_complete_pending(&self) -> bool {
-        let ranges = self.pending_character_ranges();
-        match (&self.pattern, self.dfa_state) {
-            (Some(pattern), Some(state)) => ranges.iter().any(|&(low, high)| {
-                pattern.can_finish_after_character(state, low, high, self.char_count)
-            }),
-            _ => !ranges.is_empty(),
-        }
-    }
-
-    /// whether this unfinished character can still spell the next character
-    /// of an allowed key, raw or escaped; being valid JSON is not enough.
+    /// A partial character in a property name must still encode the next
+    /// character of an allowed key, not merely be syntactically valid JSON.
     fn can_complete_key(&self, remaining: &str) -> bool {
         if self.pending.is_empty() {
             return true;
@@ -251,10 +206,80 @@ impl StringState {
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&self.pending))
     }
 
-    /// consume one byte; None refuses it. a character after which no match
-    /// of an allowed length is reachable is refused: the string could never
-    /// close. escapes feed the pattern the character they encode, as UTF-8,
-    /// and count as one character.
+    /// Whether the string can still close: an unfinished character must still
+    /// encode some scalar, and with a pattern one after which a match of an
+    /// allowed length stays reachable.
+    fn can_complete(&self) -> bool {
+        let pattern = self.pattern.as_ref().zip(self.dfa_state);
+        if self.pending.is_empty() {
+            return pattern.map_or(true, |(pattern, state)| {
+                pattern.can_finish(state, self.char_count)
+            });
+        }
+        let ranges = self.pending_character_ranges();
+        match pattern {
+            Some((pattern, state)) => ranges.into_iter().any(|(low, high)| {
+                pattern.can_finish_after_character(state, low, high, self.char_count)
+            }),
+            None => !ranges.is_empty(),
+        }
+    }
+
+    /// Scalar ranges still encodable by this unfinished JSON character; empty
+    /// when it can encode none, such as a lone low surrogate. The pattern
+    /// consumes decoded Unicode, so escape bytes do not spend length.
+    fn pending_character_ranges(&self) -> Vec<(u32, u32)> {
+        fn hex_range(digits: &[u8]) -> (u32, u32) {
+            let prefix = digits.iter().fold(0, |value, &byte| {
+                (value << 4) | (byte as char).to_digit(16).expect("validated hex digit")
+            });
+            let bits = 4 * (4 - digits.len());
+            (prefix << bits, (prefix << bits) | ((1 << bits) - 1))
+        }
+
+        if self.pending[0] != b'\\' {
+            let (width, mask, minimum) = match self.pending[0] {
+                0xc2..=0xdf => (2, 0x1f, 0x80),
+                0xe0..=0xef => (3, 0x0f, 0x800),
+                _ => (4, 0x07, 0x10000),
+            };
+            let prefix = self.pending[1..]
+                .iter()
+                .fold((self.pending[0] & mask) as u32, |value, &byte| {
+                    (value << 6) | (byte & 0x3f) as u32
+                });
+            let bits = 6 * (width - self.pending.len());
+            let low = prefix << bits;
+            return vec![(low.max(minimum), (low | ((1 << bits) - 1)).min(0x10ffff))];
+        }
+        // A lone backslash can still begin a Unicode escape for any scalar.
+        if self.pending.len() <= 2 {
+            return vec![(0, 0x10ffff)];
+        }
+        if self.pending.len() < 6 {
+            let (low, high) = hex_range(&self.pending[2..]);
+            let mut ranges = vec![(low, high.min(0xd7ff)), (low.max(0xe000), high)];
+            let (first, last) = (low.max(0xd800), high.min(0xdbff));
+            if first <= last {
+                ranges.push((
+                    0x10000 + ((first - 0xd800) << 10),
+                    0x10000 + ((last - 0xd800) << 10) + 0x3ff,
+                ));
+            }
+            ranges.retain(|&(low, high)| low <= high);
+            return ranges;
+        }
+        // A completed high surrogate is pending until its low surrogate ends.
+        let (high, _) = hex_range(&self.pending[2..6]);
+        let (low_first, low_last) = hex_range(self.pending.get(8..).unwrap_or_default());
+        let (first, last) = (low_first.max(0xdc00), low_last.min(0xdfff));
+        if first > last {
+            return Vec::new();
+        }
+        let base = 0x10000 + ((high - 0xd800) << 10);
+        vec![(base + first - 0xdc00, base + last - 0xdc00)]
+    }
+
     fn advance(&mut self, byte: u8) -> Option<StringStep> {
         if self.pending.is_empty()
             && byte != b'"'
@@ -267,10 +292,16 @@ impl StringState {
             StringStep::Character(character) => {
                 self.char_count += 1;
                 if let (Some(pattern), Some(state)) = (&self.pattern, &mut self.dfa_state) {
+                    let dfa = &pattern.dfa;
                     let mut buffer = [0; 4];
                     for &byte in character.encode_utf8(&mut buffer).as_bytes() {
-                        *state = pattern.dfa.next_state(*state, byte);
+                        *state = dfa.next_state(*state, byte);
+                        if dfa.is_dead_state(*state) {
+                            return None;
+                        }
                     }
+                    // A match must stay reachable at a length within
+                    // minLength and maxLength, or the string could never close.
                     if !pattern.can_finish(*state, self.char_count) {
                         return None;
                     }
@@ -281,27 +312,20 @@ impl StringState {
                     return None;
                 }
                 if let (Some(pattern), Some(state)) = (&self.pattern, self.dfa_state) {
-                    let eoi_state = pattern.dfa.next_eoi_state(state);
-                    if !pattern.dfa.is_match_state(eoi_state) {
+                    let dfa = &pattern.dfa;
+                    if !dfa.is_match_state(dfa.next_eoi_state(state)) {
                         return None;
                     }
                 }
             }
             StringStep::Pending => {
-                if !self.can_complete_pending() {
+                if !self.can_complete() {
                     return None;
                 }
             }
         }
         Some(step)
     }
-}
-
-/// the value of up to four validated hex digits
-fn hex_value(digits: &[u8]) -> u32 {
-    digits.iter().fold(0, |value, &byte| {
-        (value << 4) | (byte as char).to_digit(16).expect("validated hex digit")
-    })
 }
 
 /// state for parsing a JSON number value
@@ -317,6 +341,8 @@ pub struct NumberState {
     expect_digit: bool,
     /// whether this is an integer (blocks decimal point and exponent)
     is_integer: bool,
+    /// for integers: the allowed values
+    range: Option<IntegerRange>,
 }
 
 impl Default for NumberState {
@@ -327,6 +353,7 @@ impl Default for NumberState {
             has_exponent: false,
             expect_digit: false,
             is_integer: false,
+            range: None,
         }
     }
 }
@@ -348,7 +375,7 @@ pub struct NullState {
 }
 
 /// syntax state within an array scope
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArraySyntaxState {
     /// expecting a value or ']' for empty/end
     ExpectValueOrEnd,
@@ -423,7 +450,7 @@ pub enum Scope {
         key_buffer: String,
         /// keys that have been used (for detecting duplicates)
         used_keys: Vec<String>,
-        /// decoder for the key being read: escapes and UTF-8 sequences
+        /// whether we're in an escape sequence (for key parsing)
         key_state: StringState,
         /// required keys that haven't been provided yet
         missing_required_keys: std::collections::HashSet<String>,
@@ -442,14 +469,176 @@ pub enum Scope {
     Enum(EnumState),
 }
 
+fn same_arc<T>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Whether two stacks allow the same continuations. Blueprints and patterns
+/// compare by identity. The innermost scopes are the likeliest to differ.
+fn same_stack(left: &[Scope], right: &[Scope]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .rev()
+            .zip(right.iter().rev())
+            .all(|pair| match pair {
+                (Scope::Root, Scope::Root) => true,
+                (
+                    Scope::Object {
+                        blueprint: b1,
+                        syntax_state: s1,
+                        key_buffer: k1,
+                        used_keys: u1,
+                        key_state: ks1,
+                        missing_required_keys: m1,
+                    },
+                    Scope::Object {
+                        blueprint: b2,
+                        syntax_state: s2,
+                        key_buffer: k2,
+                        used_keys: u2,
+                        key_state: ks2,
+                        missing_required_keys: m2,
+                    },
+                ) => {
+                    Arc::ptr_eq(b1, b2)
+                        && s1 == s2
+                        && k1 == k2
+                        && u1 == u2
+                        && ks1.same_state(ks2)
+                        && m1 == m2
+                }
+                (Scope::String(a), Scope::String(b)) => a.same_state(b),
+                (Scope::Number(a), Scope::Number(b)) => {
+                    a.buffer == b.buffer
+                        && a.has_decimal == b.has_decimal
+                        && a.has_exponent == b.has_exponent
+                        && a.expect_digit == b.expect_digit
+                        && a.is_integer == b.is_integer
+                        && a.range == b.range
+                }
+                (Scope::Boolean(a), Scope::Boolean(b)) => {
+                    a.target == b.target && a.position == b.position
+                }
+                (Scope::Null(a), Scope::Null(b)) => a.position == b.position,
+                (Scope::Array(a), Scope::Array(b)) => {
+                    a.syntax_state == b.syntax_state
+                        && same_arc(&a.item_blueprint, &b.item_blueprint)
+                        && a.item_count == b.item_count
+                        && a.min_items == b.min_items
+                        && a.max_items == b.max_items
+                }
+                (Scope::Enum(a), Scope::Enum(b)) => {
+                    a.candidates == b.candidates && a.cursor == b.cursor
+                }
+                _ => false,
+            })
+}
+
+/// The parser stacks used as a scan-cache key. Byte validation reads only the
+/// stacks, so equal keys have equal scans except for tokens that complete the
+/// document, whose final check also reads the output. The key owns its blueprints
+/// and patterns, so a cached address cannot be reused by a different one.
+#[derive(Clone)]
+pub struct JsonScanKey(Vec<Vec<Scope>>);
+
+impl JsonScanKey {
+    fn new<'a>(readings: impl Iterator<Item = &'a Vec<Scope>>) -> Self {
+        let mut readings: Vec<Vec<Scope>> = readings.cloned().collect();
+        for scope in readings.iter_mut().flatten() {
+            match scope {
+                Scope::String(state) | Scope::Object { key_state: state, .. } => {
+                    state.canonicalize_count()
+                }
+                _ => {}
+            }
+        }
+        Self(readings)
+    }
+}
+
+impl PartialEq for JsonScanKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(&other.0).all(|(left, right)| same_stack(left, right))
+    }
+}
+
+impl Eq for JsonScanKey {}
+
+impl Hash for JsonScanKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for stack in &self.0 {
+            stack.len().hash(state);
+        }
+        for scope in self.0.iter().flatten() {
+            std::mem::discriminant(scope).hash(state);
+            match scope {
+                Scope::Root => {}
+                Scope::Object {
+                    blueprint,
+                    syntax_state,
+                    key_buffer,
+                    used_keys,
+                    key_state,
+                    missing_required_keys,
+                } => {
+                    Arc::as_ptr(blueprint).hash(state);
+                    (syntax_state, key_buffer, used_keys).hash(state);
+                    key_state.hash_state(state);
+                    let mut missing: Vec<&String> = missing_required_keys.iter().collect();
+                    missing.sort();
+                    missing.hash(state);
+                }
+                Scope::String(string) => string.hash_state(state),
+                Scope::Number(number) => (
+                    &number.buffer,
+                    number.has_decimal,
+                    number.has_exponent,
+                    number.expect_digit,
+                    number.is_integer,
+                    number.range,
+                )
+                    .hash(state),
+                Scope::Boolean(boolean) => (boolean.target, boolean.position).hash(state),
+                Scope::Null(null) => null.position.hash(state),
+                Scope::Array(array) => {
+                    array.syntax_state.hash(state);
+                    array.item_blueprint.as_ref().map(Arc::as_ptr).hash(state);
+                    (array.item_count, array.min_items, array.max_items).hash(state);
+                }
+                Scope::Enum(values) => (&values.candidates, values.cursor).hash(state),
+            }
+        }
+    }
+}
+
+/// what a token does to the output so far
+enum TokenCheck {
+    /// allowed, whatever the output
+    Allowed,
+    /// completes the document, which then does or does not satisfy the schema
+    Completes(bool),
+    /// not allowed, as no token that starts with this many of its bytes is
+    Rejected(usize),
+}
+
 /// a JSON schema constraint engine using stack-based scopes
+///
+/// where several branches of an anyOf or oneOf fit the output so far, the engine
+/// follows each on its own stack. An empty stack is a finished document.
 pub struct JsonEngine {
-    vocab: Arc<HashMap<usize, Vec<u8>>>,
+    vocab: Arc<Vec<Vec<u8>>>,
     vocab_size: usize,
     root_blueprint: Arc<SchemaBlueprint>,
     root_value_blueprint: Arc<PropertyBlueprint>,
-    stack: Vec<Scope>,
-    finished: bool,
+    schema: Arc<Value>,
+    output: Vec<u8>,
+    readings: Vec<Vec<Scope>>,
     dead: bool,
 }
 
@@ -459,25 +648,21 @@ impl JsonEngine {
         let schema: Value = serde_json::from_str(schema_str).map_err(|e| {
             ConstraintError::CompilationError(format!("Invalid JSON schema: {}", e))
         })?;
+        let schema = resolve_schema(&schema)?;
 
         let root_blueprint = Arc::new(SchemaBlueprint::from_value(&schema)?);
-        let root_value_blueprint = Arc::new(PropertyBlueprint::from_value("_root", &schema)?);
+        let root_value_blueprint = Arc::new(PropertyBlueprint::from_value("_root", &schema));
 
         let vocab_size = vocabulary.len();
-        let mut vocab = HashMap::with_capacity(vocab_size);
-        for (id, bytes) in vocabulary.into_iter().enumerate() {
-            vocab.insert(id, bytes);
-        }
-
-        let stack = vec![Scope::Root];
 
         Ok(JsonEngine {
-            vocab: Arc::new(vocab),
+            vocab: Arc::new(vocabulary),
             vocab_size,
             root_blueprint,
             root_value_blueprint,
-            stack,
-            finished: false,
+            schema: Arc::new(schema),
+            output: Vec::new(),
+            readings: vec![vec![Scope::Root]],
             dead: false,
         })
     }
@@ -495,7 +680,22 @@ impl JsonEngine {
 
     #[inline]
     fn number_is_complete(state: &NumberState) -> bool {
-        state.buffer.chars().any(|c| c.is_ascii_digit()) && !state.expect_digit
+        !state.expect_digit
+            && serde_json::from_str::<serde_json::Number>(&state.buffer).is_ok()
+            && state
+                .range
+                .map_or(true, |range| range.contains_text(&state.buffer))
+    }
+
+    fn complete(stack: &[Scope]) -> bool {
+        stack.is_empty()
+            || matches!(stack, [Scope::Number(state)] if Self::number_is_complete(state))
+            || matches!(stack, [Scope::Enum(state)] if state.candidates.iter().any(|c| c.len() == state.cursor))
+    }
+
+    fn valid_completion(&self, bytes: &[u8]) -> bool {
+        serde_json::from_slice::<Value>(bytes)
+            .is_ok_and(|value| crate::schema::value_matches_schema(&value, &self.schema))
     }
 
     /// helper to update parent scope state after a value is complete
@@ -513,7 +713,31 @@ impl JsonEngine {
         }
     }
 
-    /// helper function: push the appropriate value scope based on schema type
+    /// Start a value on this stack. Where more than one branch can start with
+    /// this byte, each further one continues on a copy of the stack.
+    fn open_value(
+        stack: &mut Vec<Scope>,
+        item_bp: &Option<Arc<PropertyBlueprint>>,
+        byte: u8,
+        forks: &mut Vec<Vec<Scope>>,
+    ) -> bool {
+        let mut opened = Vec::new();
+        Self::push_value_scope(&mut opened, item_bp, byte);
+        let mut opened = opened.into_iter();
+        let Some(first) = opened.next() else {
+            return false;
+        };
+        for scope in opened {
+            let mut fork = stack.clone();
+            fork.push(scope);
+            forks.push(fork);
+        }
+        stack.push(first);
+        true
+    }
+
+    /// helper function: push a value scope based on schema type, one for each
+    /// branch of an anyOf or oneOf that can start with this byte
     fn push_value_scope(
         stack: &mut Vec<Scope>,
         item_bp: &Option<Arc<PropertyBlueprint>>,
@@ -521,6 +745,12 @@ impl JsonEngine {
     ) -> bool {
         // priority: check for enum values first
         if let Some(bp) = item_bp {
+            if !bp.any_of.is_empty() {
+                for branch in &bp.any_of {
+                    Self::push_value_scope(stack, &Some(Arc::clone(branch)), byte);
+                }
+                return !stack.is_empty();
+            }
             if let Some(ref enum_vals) = bp.enum_values {
                 // filter candidates that start with this byte
                 let matching: Vec<Vec<u8>> = enum_vals
@@ -546,28 +776,6 @@ impl JsonEngine {
             .map(|bp| bp.schema_types.clone())
             .unwrap_or_else(|| vec![SchemaType::Any]);
 
-        // helper function: check if a byte matches a type
-        fn byte_matches_type(byte: u8, schema_type: &SchemaType) -> bool {
-            match schema_type {
-                SchemaType::String => byte == b'"',
-                SchemaType::Number | SchemaType::Integer => byte.is_ascii_digit() || byte == b'-',
-                SchemaType::Boolean => byte == b't' || byte == b'f',
-                SchemaType::Null => byte == b'n',
-                SchemaType::Object => byte == b'{',
-                SchemaType::Array => byte == b'[',
-                SchemaType::Any => {
-                    byte == b'"'
-                        || byte.is_ascii_digit()
-                        || byte == b'-'
-                        || byte == b't'
-                        || byte == b'f'
-                        || byte == b'n'
-                        || byte == b'{'
-                        || byte == b'['
-                }
-            }
-        }
-
         // helper function: push a scope for a specific type
         fn push_scope_for_type(
             stack: &mut Vec<Scope>,
@@ -581,13 +789,16 @@ impl JsonEngine {
                         // pass constraints from item blueprint
                         let string_state = if let Some(bp) = item_bp {
                             StringState::with_pattern_and_constraints(
-                                bp.pattern.as_ref(),
+                                bp.pattern.clone(),
                                 bp.min_length,
                                 bp.max_length,
                             )
                         } else {
                             StringState::new_started()
                         };
+                        if !string_state.can_complete() {
+                            return false;
+                        }
                         stack.push(Scope::String(string_state));
                         return true;
                     }
@@ -598,6 +809,12 @@ impl JsonEngine {
                         ns.buffer.push(byte as char);
                         ns.expect_digit = byte == b'-';
                         ns.is_integer = *schema_type == SchemaType::Integer;
+                        if ns.is_integer {
+                            ns.range = item_bp.as_ref().and_then(|bp| bp.integer_range);
+                            if ns.range.is_some_and(|range| !range.allows_prefix(&ns.buffer)) {
+                                return false;
+                            }
+                        }
                         stack.push(Scope::Number(ns));
                         return true;
                     }
@@ -631,7 +848,6 @@ impl JsonEngine {
                                 (Arc::clone(obp), obp.required.clone())
                             } else {
                                 let empty = Arc::new(SchemaBlueprint {
-                                    root_type: SchemaType::Object,
                                     properties: std::collections::HashMap::new(),
                                     required: std::collections::HashSet::new(),
                                     allowed_keys: Vec::new(),
@@ -640,7 +856,6 @@ impl JsonEngine {
                             }
                         } else {
                             let empty = Arc::new(SchemaBlueprint {
-                                root_type: SchemaType::Object,
                                 properties: std::collections::HashMap::new(),
                                 required: std::collections::HashSet::new(),
                                 allowed_keys: Vec::new(),
@@ -702,7 +917,6 @@ impl JsonEngine {
                     }
                     if byte == b'{' {
                         let empty = Arc::new(SchemaBlueprint {
-                            root_type: SchemaType::Object,
                             properties: std::collections::HashMap::new(),
                             required: std::collections::HashSet::new(),
                             allowed_keys: Vec::new(),
@@ -729,7 +943,7 @@ impl JsonEngine {
 
         // find which types match this byte
         for schema_type in &schema_types {
-            if byte_matches_type(byte, schema_type) {
+            if schema_type.can_start(byte) {
                 // a digit opens one number, which keeps the fraction and
                 // exponent "number" allows even when "integer" is listed first
                 let schema_type = if *schema_type == SchemaType::Integer
@@ -748,56 +962,101 @@ impl JsonEngine {
 
     /// check if a token is valid from the current state
     fn validate_token(&self, token_bytes: &[u8]) -> bool {
-        if token_bytes.is_empty() || self.dead || self.finished {
-            return false;
+        matches!(
+            self.check_token(token_bytes),
+            TokenCheck::Allowed | TokenCheck::Completes(true)
+        )
+    }
+
+    /// A token that completes the document gets the final whole-document check,
+    /// and so also depends on the output.
+    fn check_token(&self, token_bytes: &[u8]) -> TokenCheck {
+        if token_bytes.is_empty() || self.dead {
+            return TokenCheck::Rejected(0);
         }
 
-        let mut temp_stack = self.stack.clone();
-        let mut temp_finished = self.finished;
-
-        for &byte in token_bytes {
-            if !Self::validate_byte_static(
-                &self.root_blueprint,
-                &self.root_value_blueprint,
-                &mut temp_stack,
-                &mut temp_finished,
-                byte,
-            ) {
-                return false;
+        // Most tokens that any reading allows are allowed by the first, so each
+        // is followed alone rather than all together.
+        let mut completes = false;
+        let mut rejected = 0;
+        for reading in self.open_readings() {
+            match self.follow(reading, token_bytes) {
+                Ok(false) => return TokenCheck::Allowed,
+                Ok(true) => completes = true,
+                Err(length) => rejected = rejected.max(length),
             }
         }
-
-        true
-    }
-
-    /// advance the actual state with a byte
-    fn advance_byte(&mut self, byte: u8) -> Result<(), ConstraintError> {
-        let valid = Self::validate_byte_static(
-            &self.root_blueprint,
-            &self.root_value_blueprint,
-            &mut self.stack,
-            &mut self.finished,
-            byte,
-        );
-
-        if !valid {
-            self.dead = true;
-            return Err(ConstraintError::InvalidState(format!(
-                "Invalid byte '{}' (0x{:02x}) in current state",
-                byte as char, byte
-            )));
+        if !completes {
+            return TokenCheck::Rejected(rejected);
         }
-        Ok(())
+        let mut output = self.output.clone();
+        output.extend_from_slice(token_bytes);
+        TokenCheck::Completes(self.valid_completion(&output))
     }
 
-    /// static version of byte validation
+    /// Whether these bytes leave this reading, and any it forks into, complete.
+    /// If they are not allowed, how many of them are enough to tell. A list is
+    /// made only once the reading forks.
+    fn follow(&self, reading: &[Scope], bytes: &[u8]) -> Result<bool, usize> {
+        let mut stack = reading.to_vec();
+        let mut forks = Vec::new();
+        let mut bytes = bytes.iter().enumerate();
+        while let Some((index, &byte)) = bytes.next() {
+            if !Self::validate_byte_static(&self.root_value_blueprint, &mut stack, byte, &mut forks)
+            {
+                return Err(index + 1);
+            }
+            if !forks.is_empty() {
+                forks.insert(0, stack);
+                Self::merge(&mut forks);
+                for (index, &byte) in bytes {
+                    if !self.advance_readings(&mut forks, byte) {
+                        return Err(index + 1);
+                    }
+                }
+                return Ok(forks.iter().all(|stack| Self::complete(stack)));
+            }
+        }
+        Ok(Self::complete(&stack))
+    }
+
+    /// Drop readings that equal an earlier one.
+    fn merge(readings: &mut Vec<Vec<Scope>>) {
+        for index in (1..readings.len()).rev() {
+            let (earlier, rest) = readings.split_at(index);
+            if earlier.iter().any(|stack| same_stack(stack, &rest[0])) {
+                readings.remove(index);
+            }
+        }
+    }
+
+    /// The readings that a further token could extend.
+    fn open_readings(&self) -> impl Iterator<Item = &Vec<Scope>> {
+        self.readings.iter().filter(|stack| !stack.is_empty())
+    }
+
+    /// Advance every reading, dropping those the byte rules out and those that
+    /// another now equals. Whether any is left.
+    fn advance_readings(&self, readings: &mut Vec<Vec<Scope>>, byte: u8) -> bool {
+        let mut forks = Vec::new();
+        readings.retain_mut(|stack| {
+            Self::validate_byte_static(&self.root_value_blueprint, stack, byte, &mut forks)
+        });
+        readings.append(&mut forks);
+        Self::merge(readings);
+        !readings.is_empty()
+    }
+
+    /// Advance one stack, adding to `forks` any further readings of this byte.
     fn validate_byte_static(
-        root_blueprint: &Arc<SchemaBlueprint>,
         root_value_blueprint: &Arc<PropertyBlueprint>,
         stack: &mut Vec<Scope>,
-        finished: &mut bool,
         byte: u8,
+        forks: &mut Vec<Vec<Scope>>,
     ) -> bool {
+        if stack.is_empty() {
+            return Self::is_whitespace(byte);
+        }
         loop {
             let scope = match stack.last_mut() {
                 Some(s) => s,
@@ -810,30 +1069,9 @@ impl JsonEngine {
                         return true;
                     }
 
-                    if root_blueprint.root_type == SchemaType::Object && byte == b'{' {
-                        *scope = Scope::Object {
-                            blueprint: Arc::clone(root_blueprint),
-                            syntax_state: ObjectSyntaxState::ExpectKeyOrEnd,
-                            key_buffer: String::new(),
-                            used_keys: Vec::new(),
-                            key_state: StringState::new_started(),
-                            missing_required_keys: root_blueprint.required.clone(),
-                        };
-                        return true;
-                    }
-
-                    let mut value_stack = Vec::new();
-                    if Self::push_value_scope(
-                        &mut value_stack,
-                        &Some(Arc::clone(root_value_blueprint)),
-                        byte,
-                    ) {
-                        if let Some(value_scope) = value_stack.pop() {
-                            *scope = value_scope;
-                            return true;
-                        }
-                    }
-                    return false;
+                    stack.clear();
+                    let root = Some(Arc::clone(root_value_blueprint));
+                    return Self::open_value(stack, &root, byte, forks);
                 }
 
                 Scope::Object {
@@ -863,26 +1101,19 @@ impl JsonEngine {
                                 }
                                 return false;
                             }
-                            // a trailing comma cannot be followed by '}'
                             if byte == b'}' && *syntax_state == ObjectSyntaxState::ExpectKeyOrEnd {
                                 // only allow closing if all required keys have been provided
                                 if !missing_required_keys.is_empty() {
                                     return false;
                                 }
                                 stack.pop();
-                                if stack.is_empty() {
-                                    *finished = true;
-                                } else {
-                                    Self::update_parent_after_value(stack);
-                                }
+                                Self::update_parent_after_value(stack);
                                 return true;
                             }
                             return false;
                         }
 
                         ObjectSyntaxState::InKey => {
-                            // keys are matched by the characters their JSON
-                            // text decodes to, as string values are
                             match key_state.advance(byte) {
                                 Some(StringStep::End) => {
                                     if !blueprint.is_key_allowed(key_buffer)
@@ -899,8 +1130,6 @@ impl JsonEngine {
                                 Some(StringStep::Pending) => {}
                                 None => return false,
                             }
-                            // only accept a prefix of an unused key that an
-                            // unfinished escape or UTF-8 sequence can still spell
                             return blueprint.allowed_keys.iter().any(|key| {
                                 !used_keys.contains(key)
                                     && key.strip_prefix(key_buffer.as_str()).is_some_and(
@@ -927,153 +1156,10 @@ impl JsonEngine {
                             if Self::is_whitespace(byte) {
                                 return true;
                             }
-
-                            let key = key_buffer.clone();
-
-                            // priority: check for enum values first
-                            if let Some(prop) = blueprint.get_property(&key) {
-                                if let Some(ref enum_vals) = prop.enum_values {
-                                    // filter candidates that start with this byte
-                                    let matching: Vec<Vec<u8>> = enum_vals
-                                        .iter()
-                                        .filter(|v| !v.is_empty() && v[0] == byte)
-                                        .cloned()
-                                        .collect();
-
-                                    if !matching.is_empty() {
-                                        *syntax_state = ObjectSyntaxState::ExpectCommaOrEnd;
-                                        stack.push(Scope::Enum(EnumState {
-                                            candidates: matching,
-                                            cursor: 1,
-                                        }));
-                                        return true;
-                                    }
-                                    return false; // byte doesn't match any enum candidate
-                                }
-                            }
-
-                            // get allowed types for this property
-                            let schema_types = blueprint
-                                .get_property(&key)
-                                .map(|p| p.schema_types.clone())
-                                .unwrap_or_else(|| vec![SchemaType::Any]);
-
-                            // helper to check if byte matches a type
-                            fn matches_type(byte: u8, t: &SchemaType) -> bool {
-                                match t {
-                                    SchemaType::String => byte == b'"',
-                                    SchemaType::Number | SchemaType::Integer => {
-                                        byte.is_ascii_digit() || byte == b'-'
-                                    }
-                                    SchemaType::Boolean => byte == b't' || byte == b'f',
-                                    SchemaType::Null => byte == b'n',
-                                    SchemaType::Object => byte == b'{',
-                                    SchemaType::Array => byte == b'[',
-                                    SchemaType::Any => {
-                                        matches_type(byte, &SchemaType::String)
-                                            || matches_type(byte, &SchemaType::Number)
-                                            || matches_type(byte, &SchemaType::Boolean)
-                                            || matches_type(byte, &SchemaType::Null)
-                                            || matches_type(byte, &SchemaType::Object)
-                                            || matches_type(byte, &SchemaType::Array)
-                                    }
-                                }
-                            }
-
-                            // Find which allowed type matches the byte
-                            let matched_type = schema_types.iter().find(|t| matches_type(byte, t));
-
-                            if let Some(prop_type) = matched_type {
-                                *syntax_state = ObjectSyntaxState::ExpectCommaOrEnd;
-                                match prop_type {
-                                    SchemaType::String => {
-                                        // get pattern and length constraints
-                                        let string_state =
-                                            if let Some(prop) = blueprint.get_property(&key) {
-                                                StringState::with_pattern_and_constraints(
-                                                    prop.pattern.as_ref(),
-                                                    prop.min_length,
-                                                    prop.max_length,
-                                                )
-                                            } else {
-                                                StringState::new_started()
-                                            };
-                                        stack.push(Scope::String(string_state));
-                                        return true;
-                                    }
-                                    SchemaType::Number | SchemaType::Integer => {
-                                        let mut ns = NumberState::default();
-                                        ns.buffer.push(byte as char);
-                                        ns.expect_digit = byte == b'-';
-                                        // as in push_value_scope, "number" anywhere in
-                                        // the list keeps fractions and exponents
-                                        ns.is_integer = *prop_type == SchemaType::Integer
-                                            && !schema_types.contains(&SchemaType::Number);
-                                        stack.push(Scope::Number(ns));
-                                        return true;
-                                    }
-                                    SchemaType::Boolean => {
-                                        if byte == b't' {
-                                            stack.push(Scope::Boolean(BooleanState {
-                                                target: "true",
-                                                position: 1,
-                                            }));
-                                        } else {
-                                            stack.push(Scope::Boolean(BooleanState {
-                                                target: "false",
-                                                position: 1,
-                                            }));
-                                        }
-                                        return true;
-                                    }
-                                    SchemaType::Null => {
-                                        stack.push(Scope::Null(NullState { position: 1 }));
-                                        return true;
-                                    }
-                                    SchemaType::Object => {
-                                        if let Some(prop) = blueprint.get_property(&key) {
-                                            let (nested_blueprint, missing_req) = if let Some(obp) =
-                                                &prop.object_blueprint
-                                            {
-                                                (Arc::clone(obp), obp.required.clone())
-                                            } else {
-                                                let empty = Arc::new(SchemaBlueprint {
-                                                    root_type: SchemaType::Object,
-                                                    properties: std::collections::HashMap::new(),
-                                                    required: std::collections::HashSet::new(),
-                                                    allowed_keys: Vec::new(),
-                                                });
-                                                (empty, std::collections::HashSet::new())
-                                            };
-                                            stack.push(Scope::Object {
-                                                blueprint: nested_blueprint,
-                                                syntax_state: ObjectSyntaxState::ExpectKeyOrEnd,
-                                                key_buffer: String::new(),
-                                                used_keys: Vec::new(),
-                                                key_state: StringState::new_started(),
-                                                missing_required_keys: missing_req,
-                                            });
-                                        }
-                                        return true;
-                                    }
-                                    SchemaType::Array => {
-                                        let prop = blueprint.get_property(&key);
-                                        let items = prop.as_ref().and_then(|p| p.items.clone());
-                                        let min_items = prop.as_ref().and_then(|p| p.min_items);
-                                        let max_items = prop.as_ref().and_then(|p| p.max_items);
-                                        let arr_state = ArrayState::with_constraints(
-                                            items, min_items, max_items,
-                                        );
-                                        stack.push(Scope::Array(arr_state));
-                                        return true;
-                                    }
-                                    SchemaType::Any => {
-                                        // Handled by specific type match above
-                                        return false;
-                                    }
-                                }
-                            }
-                            return false;
+                            let property =
+                                blueprint.get_property(key_buffer).cloned().map(Arc::new);
+                            *syntax_state = ObjectSyntaxState::ExpectCommaOrEnd;
+                            return Self::open_value(stack, &property, byte, forks);
                         }
 
                         ObjectSyntaxState::ExpectCommaOrEnd => {
@@ -1098,11 +1184,7 @@ impl JsonEngine {
                                     return false;
                                 }
                                 stack.pop();
-                                if stack.is_empty() {
-                                    *finished = true;
-                                } else {
-                                    Self::update_parent_after_value(stack);
-                                }
+                                Self::update_parent_after_value(stack);
                                 return true;
                             }
                             return false;
@@ -1110,22 +1192,15 @@ impl JsonEngine {
                     }
                 }
 
-                Scope::String(state) => {
-                    // the string state checks minLength, maxLength and the
-                    // pattern as it decodes
-                    match state.advance(byte) {
-                        None => return false,
-                        Some(StringStep::End) => {
-                            // string complete
-                            stack.pop();
-                            if stack.is_empty() {
-                                *finished = true;
-                            }
-                            return true;
-                        }
-                        Some(_) => return true,
+                Scope::String(state) => match state.advance(byte) {
+                    Some(StringStep::End) => {
+                        stack.pop();
+                        Self::update_parent_after_value(stack);
+                        return true;
                     }
-                }
+                    Some(_) => return true,
+                    None => return false,
+                },
 
                 Scope::Number(state) => {
                     // Check for terminators first
@@ -1141,7 +1216,6 @@ impl JsonEngine {
 
                     // Handle number characters
                     if byte.is_ascii_digit() {
-                        // json forbids leading zeros in the integer part
                         if !state.has_decimal
                             && !state.has_exponent
                             && matches!(state.buffer.as_str(), "0" | "-0")
@@ -1150,9 +1224,10 @@ impl JsonEngine {
                         }
                         state.buffer.push(byte as char);
                         state.expect_digit = false;
-                        return true;
+                        return state
+                            .range
+                            .map_or(true, |range| range.allows_prefix(&state.buffer));
                     }
-                    // '.' and 'e' must follow a digit, so "-.5" and "1.e5" are rejected
                     if byte == b'.'
                         && !state.expect_digit
                         && !state.has_decimal
@@ -1191,9 +1266,6 @@ impl JsonEngine {
                         if state.position == state.target.len() {
                             // Boolean complete
                             stack.pop();
-                            if stack.is_empty() {
-                                *finished = true;
-                            }
                         }
                         return true;
                     }
@@ -1208,9 +1280,6 @@ impl JsonEngine {
                         if state.position == 4 {
                             // Null complete
                             stack.pop();
-                            if stack.is_empty() {
-                                *finished = true;
-                            }
                         }
                         return true;
                     }
@@ -1224,7 +1293,6 @@ impl JsonEngine {
                                 return true;
                             }
                             if byte == b']' {
-                                // a trailing comma cannot be followed by ']'
                                 if state.syntax_state == ArraySyntaxState::ExpectValue {
                                     return false;
                                 }
@@ -1235,11 +1303,7 @@ impl JsonEngine {
                                     }
                                 }
                                 stack.pop();
-                                if stack.is_empty() {
-                                    *finished = true;
-                                } else {
-                                    Self::update_parent_after_value(stack);
-                                }
+                                Self::update_parent_after_value(stack);
                                 return true;
                             }
                             // check maxitems before allowing new item
@@ -1252,7 +1316,7 @@ impl JsonEngine {
                             state.syntax_state = ArraySyntaxState::ExpectCommaOrEnd;
                             state.item_count += 1;
                             let item_bp = state.item_blueprint.clone();
-                            return Self::push_value_scope(stack, &item_bp, byte);
+                            return Self::open_value(stack, &item_bp, byte, forks);
                         }
 
                         ArraySyntaxState::ExpectCommaOrEnd => {
@@ -1277,11 +1341,7 @@ impl JsonEngine {
                                     }
                                 }
                                 stack.pop();
-                                if stack.is_empty() {
-                                    *finished = true;
-                                } else {
-                                    Self::update_parent_after_value(stack);
-                                }
+                                Self::update_parent_after_value(stack);
                                 return true;
                             }
                             return false;
@@ -1297,22 +1357,13 @@ impl JsonEngine {
                     // if so, pop on delimiters
                     let has_complete = state.candidates.iter().any(|c| c.len() == cursor);
 
-                    if has_complete {
-                        // allow delimiters that would end this value
-                        if byte == b',' || byte == b'}' || byte == b']' || Self::is_whitespace(byte)
-                        {
-                            // pop the enum scope
-                            stack.pop();
-                            if stack.is_empty() {
-                                // a root value may only be followed by whitespace
-                                *finished = true;
-                                return Self::is_whitespace(byte);
-                            }
-                            // reprocess this byte with the parent scope so its own
-                            // comma, close, minitems and required-key rules apply
-                            Self::update_parent_after_value(stack);
-                            continue;
+                    if has_complete && Self::is_number_terminator(byte) {
+                        stack.pop();
+                        if stack.is_empty() {
+                            return Self::is_whitespace(byte);
                         }
+                        Self::update_parent_after_value(stack);
+                        continue;
                     }
 
                     // check if byte matches any remaining candidate at current cursor
@@ -1331,14 +1382,11 @@ impl JsonEngine {
                     state.cursor += 1;
                     state.candidates = new_candidates;
 
-                    // check if we just completed a match
+                    // Close once no longer candidate remains. A complete prefix
+                    // such as 12 in [12, 123] closes at the following delimiter.
                     let new_cursor = state.cursor;
-                    if state.candidates.iter().any(|c| c.len() == new_cursor) {
-                        // have a complete match, pop and update parent
+                    if state.candidates.iter().all(|c| c.len() == new_cursor) {
                         stack.pop();
-                        if stack.is_empty() {
-                            *finished = true;
-                        }
                     }
 
                     return true;
@@ -1349,67 +1397,106 @@ impl JsonEngine {
 }
 
 impl ConstraintEngine for JsonEngine {
-    fn reset(&mut self) {
-        self.stack = vec![Scope::Root];
-        self.finished = false;
-        self.dead = false;
+    fn get_valid_tokens(&self) -> Vec<usize> {
+        self.scan().0
     }
 
-    fn get_valid_tokens(&self) -> Vec<usize> {
-        if self.dead || self.finished {
-            return Vec::new();
+    fn scan_key(&self) -> Option<ScanKey> {
+        Some(if self.dead || self.open_readings().next().is_none() {
+            ScanKey::Empty
+        } else {
+            ScanKey::Json(JsonScanKey::new(self.open_readings()))
+        })
+    }
+
+    fn is_valid_token(&self, token_id: usize) -> bool {
+        self.vocab.get(token_id).is_some_and(|bytes| self.validate_token(bytes))
+    }
+
+    fn scan(&self) -> (Vec<usize>, Vec<usize>) {
+        if self.dead {
+            return (Vec::new(), Vec::new());
         }
 
         let mut valid_tokens = Vec::new();
-
-        for token_id in 0..self.vocab_size {
-            if let Some(bytes) = self.vocab.get(&token_id) {
-                if !bytes.is_empty() && self.validate_token(bytes) {
-                    valid_tokens.push(token_id);
+        let mut output_dependent = Vec::new();
+        let mut first_bytes = [None; 256];
+        // Pairs of first bytes that some rejected token has ruled out.
+        let mut rejected_pairs = vec![false; 1 << 16];
+        for (token_id, bytes) in self.vocab.iter().enumerate() {
+            let Some(&first) = bytes.first() else {
+                continue;
+            };
+            // Reject impossible initial bytes once, rather than cloning the parser
+            // for every token with that prefix. Surviving tokens still receive the
+            // full parser and completed-document validation.
+            let allowed = *first_bytes[first as usize].get_or_insert_with(|| {
+                let mut readings = self.open_readings().cloned().collect();
+                self.advance_readings(&mut readings, first)
+            });
+            if !allowed {
+                continue;
+            }
+            let pair = bytes
+                .get(1)
+                .map(|&second| usize::from(first) << 8 | usize::from(second));
+            if pair.is_some_and(|pair| rejected_pairs[pair]) {
+                continue;
+            }
+            match self.check_token(bytes) {
+                TokenCheck::Allowed => valid_tokens.push(token_id),
+                TokenCheck::Completes(valid) => {
+                    if valid {
+                        valid_tokens.push(token_id);
+                    }
+                    output_dependent.push(token_id);
+                }
+                TokenCheck::Rejected(length) => {
+                    if let Some(pair) = pair.filter(|_| length <= 2) {
+                        rejected_pairs[pair] = true;
+                    }
                 }
             }
         }
 
-        valid_tokens
+        (valid_tokens, output_dependent)
     }
 
     fn advance(&mut self, token_id: usize) -> Result<(), ConstraintError> {
         let bytes = self
             .vocab
-            .get(&token_id)
+            .get(token_id)
             .ok_or_else(|| ConstraintError::InvalidTokenId {
                 token_id,
                 vocab_size: self.vocab_size,
             })?
             .clone();
 
-        for &byte in &bytes {
-            self.advance_byte(byte)?;
+        if !self.validate_token(&bytes) {
+            self.dead = true;
+            return Err(ConstraintError::InvalidState(
+                "Token violates the JSON schema".into(),
+            ));
         }
+
+        let mut readings: Vec<Vec<Scope>> = self.open_readings().cloned().collect();
+        for &byte in &bytes {
+            self.advance_readings(&mut readings, byte);
+        }
+        self.readings = readings;
+        self.output.extend_from_slice(&bytes);
 
         Ok(())
     }
 
     fn is_finished(&self) -> bool {
-        if self.finished && self.stack.is_empty() {
-            return true;
-        }
-
-        // a root number or enum value has no closing delimiter, so it is complete
-        // as soon as its buffer is a full value
-        match self.stack.as_slice() {
-            [Scope::Number(state)] => Self::number_is_complete(state),
-            [Scope::Enum(state)] => state.candidates.iter().any(|c| c.len() == state.cursor),
-            _ => false,
-        }
+        !self.dead
+            && self.readings.iter().any(|stack| Self::complete(stack))
+            && self.valid_completion(&self.output)
     }
 
     fn is_dead(&self) -> bool {
         self.dead
-    }
-
-    fn current_state_id(&self) -> u32 {
-        self.stack.len() as u32
     }
 
     fn clone_box(&self) -> Box<dyn ConstraintEngine> {
@@ -1418,8 +1505,9 @@ impl ConstraintEngine for JsonEngine {
             vocab_size: self.vocab_size,
             root_blueprint: Arc::clone(&self.root_blueprint),
             root_value_blueprint: Arc::clone(&self.root_value_blueprint),
-            stack: self.stack.clone(),
-            finished: self.finished,
+            schema: Arc::clone(&self.schema),
+            output: self.output.clone(),
+            readings: self.readings.clone(),
             dead: self.dead,
         })
     }
@@ -1428,6 +1516,75 @@ impl ConstraintEngine for JsonEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefix_filter_matches_full_token_validation() {
+        let mut vocabulary: Vec<Vec<u8>> = (0..=255).map(|byte| vec![byte]).collect();
+        vocabulary.extend([
+            vec![],
+            b"true".to_vec(),
+            b"null".to_vec(),
+            b"1e+2".to_vec(),
+            b"01".to_vec(),
+            b"\"\\u00e9\"".to_vec(),
+            "\"é🚀\"".as_bytes().to_vec(),
+            b"[1,]".to_vec(),
+            b"{} \n".to_vec(),
+            b"\"a\":1}".to_vec(),
+            // A token ruled out by its third byte must not rule out the next one.
+            b"1,x".to_vec(),
+            b"1,1".to_vec(),
+            b"[1x".to_vec(),
+            b"[1]".to_vec(),
+        ]);
+        for (schema, document) in [
+            (r#"{"type":"array","items":{"type":"integer"}}"#, "[1,10]"),
+            (
+                r#"{"anyOf":[{"type":"array","items":{"type":"integer"}},{"type":"array","items":{"type":"string"}}]}"#,
+                "[1,10]",
+            ),
+            (r#"{"type":"string","maxLength":2}"#, "\"é🚀\""),
+            (r#"{"type":"string","pattern":"^é$"}"#, "\"\\u00e9\""),
+            (r#"{"enum":[1,10]}"#, "10"),
+            (r#"{"type":"number"}"#, "1e+2"),
+            (
+                r#"{"type":"object","properties":{"a":{"type":"array","items":{"enum":[1,10]},"minItems":2}},"required":["a"]}"#,
+                "{\"a\":[1,10]}",
+            ),
+            (
+                r##"{"type":"object","properties":{"a":{"anyOf":[{"$ref":"#/$defs/list"},{"type":"integer"},{"type":"number"},{"const":"é"},{"const":null}]}},"$defs":{"list":{"type":"array","items":{"const":10}}}}"##,
+                "{\"a\":1.5}",
+            ),
+            (
+                r#"{"type":"object","properties":{"a":{"anyOf":[{"type":"array","items":{"const":1}},{"type":"array","items":{"type":"integer"},"minItems":2},{"const":[10]}]}},"required":["a"]}"#,
+                "{\"a\":[1,10]}",
+            ),
+            (
+                r#"{"anyOf":[{"enum":[1,10]},{"type":"integer","minimum":5},{"type":"number"}]}"#,
+                "10",
+            ),
+        ] {
+            let mut engine = JsonEngine::new(vocabulary.clone(), schema).unwrap();
+            for byte in document.bytes().map(Some).chain(std::iter::once(None)) {
+                let reference: Vec<usize> = engine
+                    .vocab
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, token)| engine.validate_token(token).then_some(id))
+                    .collect();
+                assert_eq!(
+                    engine.get_valid_tokens(),
+                    reference,
+                    "{schema}: {:?}",
+                    engine.output
+                );
+                if let Some(byte) = byte {
+                    engine.advance(byte as usize).unwrap();
+                }
+            }
+            assert!(engine.is_finished());
+        }
+    }
 
     fn make_typed_vocab() -> Vec<Vec<u8>> {
         vec![
@@ -1824,6 +1981,30 @@ mod tests {
     }
 
     #[test]
+    fn test_enum_prefix_value_does_not_hide_longer_value() {
+        let vocab: Vec<Vec<u8>> = (0..=255).map(|byte| vec![byte]).collect();
+        let schema = r#"{"type":"array","items":{"enum":[12,123]}}"#;
+        for document in ["[123]", "[12,123]", "[12]"] {
+            let mut engine = JsonEngine::new(vocab.clone(), schema).unwrap();
+            for byte in document.bytes() {
+                engine.advance(byte as usize).unwrap();
+            }
+            assert!(engine.is_finished(), "{document}");
+        }
+
+        let mut engine = JsonEngine::new(vocab.clone(), r#"{"enum":[12,123]}"#).unwrap();
+        engine.advance(b'1' as usize).unwrap();
+        engine.advance(b'2' as usize).unwrap();
+        assert!(engine.is_finished());
+        let valid = engine.get_valid_tokens();
+        assert!(valid.contains(&(b'3' as usize)));
+        assert!(!valid.contains(&(b'4' as usize)));
+        engine.advance(b'3' as usize).unwrap();
+        assert!(engine.is_finished());
+        assert!(engine.get_valid_tokens().is_empty());
+    }
+
+    #[test]
     fn test_union_type_accepts_string() {
         // union type: ["string", "null"]
         let vocab = vec![
@@ -1953,8 +2134,7 @@ mod tests {
             b",".to_vec(),     // 3
             b"\"b\"".to_vec(), // 4
         ];
-        let schema =
-            r#"{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"}}"#;
+        let schema = r#"{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string"}}"#;
         let mut engine = JsonEngine::new(vocab, schema).unwrap();
 
         engine.advance(0).unwrap(); // '['
@@ -2008,11 +2188,135 @@ mod tests {
         let vocab = vec![b"\"".to_vec(), b"A".to_vec(), b"B".to_vec(), b"X".to_vec()];
         let mut engine = JsonEngine::new(vocab, r#"{"type":"string","pattern":"^AB"}"#).unwrap();
         engine.advance(0).unwrap();
-        // after a leading X the string could never match, so never close.
+        // After a leading X the string could never match, so never close.
         assert_eq!(engine.get_valid_tokens(), vec![1]);
         engine.advance(1).unwrap();
         engine.advance(2).unwrap();
         assert_eq!(engine.get_valid_tokens(), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn test_min_length_pattern_rejects_branches_that_end_too_short() {
+        let vocab = vec![b"\"".to_vec(), b"A".to_vec(), b"B".to_vec()];
+        let schema = r#"{"type":"string","pattern":"^(A|BBB)$","minLength":2}"#;
+        let mut engine = JsonEngine::new(vocab, schema).unwrap();
+        engine.advance(0).unwrap();
+        // "A" matches but is shorter than minLength and cannot grow.
+        assert_eq!(engine.get_valid_tokens(), vec![2]);
+        engine.advance(2).unwrap();
+        engine.advance(2).unwrap();
+        assert_eq!(engine.get_valid_tokens(), vec![2]);
+        engine.advance(2).unwrap();
+        assert_eq!(engine.get_valid_tokens(), vec![0]);
+    }
+
+    #[test]
+    fn test_min_length_outside_pattern_lengths_is_rejected() {
+        let vocab = || vec![b"\"".to_vec(), b"A".to_vec()];
+        for (schema, accepted) in [
+            (r#"{"type":"string","pattern":"^[A-Z]{3}$","minLength":5}"#, false),
+            // Two characters are four bytes: lengths count characters.
+            (r#"{"type":"string","pattern":"^é{2}$","minLength":3}"#, false),
+            (r#"{"type":"string","pattern":"^é{2}$","minLength":2}"#, true),
+            // Lengths 1 and 4 match, but none in 2..=3.
+            (r#"{"type":"string","pattern":"^(A|BBBB)$","minLength":2,"maxLength":3}"#, false),
+            (r#"{"type":"string","pattern":"^(A|BBBB)$","minLength":2,"maxLength":4}"#, true),
+            // Search semantics: anything may follow the match.
+            (r#"{"type":"string","pattern":"^AB","minLength":5}"#, true),
+        ] {
+            assert_eq!(JsonEngine::new(vocab(), schema).is_ok(), accepted, "{schema}");
+        }
+    }
+
+    fn feed_bytes(schema: &str, doc: impl AsRef<[u8]>) -> Result<JsonEngine, usize> {
+        let vocab = (0..=255u8).map(|b| vec![b]).collect();
+        let mut engine = JsonEngine::new(vocab, schema).unwrap();
+        for (offset, &byte) in doc.as_ref().iter().enumerate() {
+            if !engine.get_valid_tokens().contains(&(byte as usize)) {
+                return Err(offset);
+            }
+            engine.advance(byte as usize).unwrap();
+        }
+        Ok(engine)
+    }
+
+    fn rejected_at(schema: &str, doc: impl AsRef<[u8]>) -> Option<usize> {
+        feed_bytes(schema, doc).err()
+    }
+
+    fn accepts_complete(schema: &str, doc: impl AsRef<[u8]>) -> bool {
+        feed_bytes(schema, doc).is_ok_and(|engine| engine.is_finished())
+    }
+
+    #[test]
+    fn test_invalid_string_contents_are_rejected() {
+        let string = r#"{"type":"string"}"#;
+        for (doc, offset) in [
+            (&br#""\x""#[..], 2),
+            (br#""\u00G0""#, 5),
+            // A low surrogate cannot stand alone, and a high one needs one
+            // next; refused at the first byte that leaves no scalar to encode.
+            (br#""\uDC00""#, 4),
+            (br#""\uD800x""#, 7),
+            (br#""\uD800\u0041""#, 9),
+            // Raw control characters must be escaped.
+            (b"\"a\nb\"", 2),
+            // Invalid UTF-8: a continuation byte alone, and an overlong lead.
+            (b"\"\x80\"", 1),
+            (b"\"\xc0\xaf\"", 1),
+            (b"\"\xed\xa0\x80\"", 2),
+        ] {
+            assert_eq!(rejected_at(string, doc), Some(offset), "{doc:?}");
+        }
+        assert!(accepts_complete(string, r#""\u00e9\uD83D\uDE80é🚀""#));
+    }
+
+    #[test]
+    fn test_partial_escape_must_still_encode_a_character() {
+        // Every completion of these prefixes is a lone surrogate, which no
+        // string may hold, so offering them would leave no valid next token.
+        for schema in [r#"{"type":"string"}"#, r#"{"type":"string","pattern":"B"}"#] {
+            for (prefix, token, expected) in [
+                (&br#"""#[..], &br"\uDC"[..], false),
+                (br#"""#, br"\uD", true),
+                (br#"""#, br"\uD83D", true),
+                (br#""\uD83D"#, br"\", true),
+                (br#""\uD83D"#, br"\uDC", true),
+                (br#""\uD83D"#, br"\uD8", false),
+                (br#""\uD83D"#, br"\u0", false),
+                (br#""\uD83D"#, b"A", false),
+                (br#""\uD83D\uDC"#, b"A", true),
+            ] {
+                let mut engine =
+                    JsonEngine::new(vec![prefix.to_vec(), token.to_vec()], schema).unwrap();
+                engine.advance(0).unwrap();
+                assert_eq!(
+                    engine.get_valid_tokens().contains(&1),
+                    expected,
+                    "{schema} {prefix:?} {token:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_root_boolean_and_null_schemas() {
+        let bool_vocab = vec![b"true".to_vec(), b"false".to_vec(), b"null".to_vec()];
+        let mut bool_engine = JsonEngine::new(bool_vocab, r#"{"type":"boolean"}"#).unwrap();
+        let valid_bool = bool_engine.get_valid_tokens();
+        assert!(valid_bool.contains(&0));
+        assert!(valid_bool.contains(&1));
+        assert!(!valid_bool.contains(&2));
+        bool_engine.advance(0).unwrap();
+        assert!(bool_engine.is_finished());
+
+        let null_vocab = vec![b"true".to_vec(), b"null".to_vec()];
+        let mut null_engine = JsonEngine::new(null_vocab, r#"{"type":"null"}"#).unwrap();
+        let valid_null = null_engine.get_valid_tokens();
+        assert!(!valid_null.contains(&0));
+        assert!(valid_null.contains(&1));
+        null_engine.advance(1).unwrap();
+        assert!(null_engine.is_finished());
     }
 
     #[test]
@@ -2149,29 +2453,6 @@ mod tests {
     }
 
     #[test]
-    fn test_invalid_string_contents_are_rejected() {
-        let string = r#"{"type":"string"}"#;
-        for (doc, offset) in [
-            (&br#""\x""#[..], 2),
-            (br#""\u00G0""#, 5),
-            // a low surrogate cannot stand alone, and a high one needs one
-            // next; refused at the first byte that leaves no scalar to encode.
-            (br#""\uDC00""#, 4),
-            (br#""\uD800x""#, 7),
-            (br#""\uD800\u0041""#, 9),
-            // raw control characters must be escaped.
-            (b"\"a\nb\"", 2),
-            // invalid UTF-8: a continuation byte alone, and an overlong lead.
-            (b"\"\x80\"", 1),
-            (b"\"\xc0\xaf\"", 1),
-            (b"\"\xed\xa0\x80\"", 2),
-        ] {
-            assert_eq!(rejected_at(string, doc), Some(offset), "{doc:?}");
-        }
-        assert!(accepts_complete(string, r#""\u00e9\uD83D\uDE80é🚀""#));
-    }
-
-    #[test]
     fn test_pending_characters_must_keep_the_pattern_reachable() {
         // a partial escape or UTF-8 sequence is allowed only if some
         // character it can still become keeps a match reachable.
@@ -2203,110 +2484,15 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_min_length_pattern_rejects_branches_that_end_too_short() {
-        let vocab = vec![b"\"".to_vec(), b"A".to_vec(), b"B".to_vec()];
-        let schema = r#"{"type":"string","pattern":"^(A|BBB)$","minLength":2}"#;
-        let mut engine = JsonEngine::new(vocab, schema).unwrap();
-        engine.advance(0).unwrap();
-        // "A" matches but is shorter than minLength and cannot grow.
-        assert_eq!(engine.get_valid_tokens(), vec![2]);
-        engine.advance(2).unwrap();
-        engine.advance(2).unwrap();
-        assert_eq!(engine.get_valid_tokens(), vec![2]);
-        engine.advance(2).unwrap();
-        assert_eq!(engine.get_valid_tokens(), vec![0]);
-    }
-
-    #[test]
-    fn test_min_length_outside_pattern_lengths_is_rejected() {
-        let vocab = || vec![b"\"".to_vec(), b"A".to_vec()];
-        for (schema, accepted) in [
-            (
-                r#"{"type":"string","pattern":"^[A-Z]{3}$","minLength":5}"#,
-                false,
-            ),
-            // two characters are four bytes: lengths count characters.
-            (
-                r#"{"type":"string","pattern":"^é{2}$","minLength":3}"#,
-                false,
-            ),
-            (
-                r#"{"type":"string","pattern":"^é{2}$","minLength":2}"#,
-                true,
-            ),
-            // lengths 1 and 4 match, but none in 2..=3.
-            (
-                r#"{"type":"string","pattern":"^(A|BBBB)$","minLength":2,"maxLength":3}"#,
-                false,
-            ),
-            (
-                r#"{"type":"string","pattern":"^(A|BBBB)$","minLength":2,"maxLength":4}"#,
-                true,
-            ),
-            // search semantics: anything may follow the match.
-            (r#"{"type":"string","pattern":"^AB","minLength":5}"#, true),
-        ] {
-            assert_eq!(
-                JsonEngine::new(vocab(), schema).is_ok(),
-                accepted,
-                "{schema}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_root_boolean_and_null_schemas() {
-        let bool_vocab = vec![b"true".to_vec(), b"false".to_vec(), b"null".to_vec()];
-        let mut bool_engine = JsonEngine::new(bool_vocab, r#"{"type":"boolean"}"#).unwrap();
-        let valid_bool = bool_engine.get_valid_tokens();
-        assert!(valid_bool.contains(&0));
-        assert!(valid_bool.contains(&1));
-        assert!(!valid_bool.contains(&2));
-        bool_engine.advance(0).unwrap();
-        assert!(bool_engine.is_finished());
-
-        let null_vocab = vec![b"true".to_vec(), b"null".to_vec()];
-        let mut null_engine = JsonEngine::new(null_vocab, r#"{"type":"null"}"#).unwrap();
-        let valid_null = null_engine.get_valid_tokens();
-        assert!(!valid_null.contains(&0));
-        assert!(valid_null.contains(&1));
-        null_engine.advance(1).unwrap();
-        assert!(null_engine.is_finished());
-    }
-
     const INT_ARRAY: &str = r#"{"type":"array","items":{"type":"integer"}}"#;
     const INT_OBJECT: &str =
         r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}"#;
     const INTEGER: &str = r#"{"type":"integer"}"#;
     const NUMBER: &str = r#"{"type":"number"}"#;
 
-    /// feed `doc` one byte at a time through a byte-level vocabulary, requiring
-    /// each byte to be in the valid token mask before advancing; returns the
-    /// engine, or the offset of the first byte the mask rejected
-    fn feed_bytes(schema: &str, doc: impl AsRef<[u8]>) -> Result<JsonEngine, usize> {
-        let vocab = (0..=255u8).map(|b| vec![b]).collect();
-        let mut engine = JsonEngine::new(vocab, schema).unwrap();
-        for (offset, &byte) in doc.as_ref().iter().enumerate() {
-            if !engine.get_valid_tokens().contains(&(byte as usize)) {
-                return Err(offset);
-            }
-            engine.advance(byte as usize).unwrap();
-        }
-        Ok(engine)
-    }
-
-    fn rejected_at(schema: &str, doc: impl AsRef<[u8]>) -> Option<usize> {
-        feed_bytes(schema, doc).err()
-    }
-
-    fn accepts_complete(schema: &str, doc: impl AsRef<[u8]>) -> bool {
-        feed_bytes(schema, doc).is_ok_and(|engine| engine.is_finished())
-    }
-
     #[test]
     fn test_array_rejects_trailing_comma() {
-        assert!(serde_json::from_str::<Value>("[1,]").is_err());
+        assert!(serde_json::from_str::<serde_json::Value>("[1,]").is_err());
         assert_eq!(rejected_at(INT_ARRAY, "[1,]"), Some(3));
         assert_eq!(rejected_at(INT_ARRAY, "[1, ]"), Some(4));
         assert_eq!(rejected_at(INT_ARRAY, "[1,2,]"), Some(5));
@@ -2314,7 +2500,7 @@ mod tests {
 
     #[test]
     fn test_object_rejects_trailing_comma() {
-        assert!(serde_json::from_str::<Value>(r#"{"a":1,}"#).is_err());
+        assert!(serde_json::from_str::<serde_json::Value>(r#"{"a":1,}"#).is_err());
         assert_eq!(rejected_at(INT_OBJECT, r#"{"a":1,}"#), Some(7));
         assert_eq!(rejected_at(INT_OBJECT, r#"{"a":1, }"#), Some(8));
     }
@@ -2371,7 +2557,7 @@ mod tests {
 
     #[test]
     fn test_number_rejects_leading_zeros() {
-        assert!(serde_json::from_str::<Value>("007").is_err());
+        assert!(serde_json::from_str::<serde_json::Value>("007").is_err());
         assert_eq!(rejected_at(INTEGER, "007"), Some(1));
         assert_eq!(rejected_at(INTEGER, "-01"), Some(2));
         assert_eq!(rejected_at(NUMBER, "00.5"), Some(1));
@@ -2435,7 +2621,7 @@ mod tests {
         ];
         for (schema, doc) in cases {
             assert!(
-                serde_json::from_str::<Value>(doc).is_ok(),
+                serde_json::from_str::<serde_json::Value>(doc).is_ok(),
                 "{doc} is not JSON"
             );
             assert!(accepts_complete(schema, doc), "rejected {doc} for {schema}");

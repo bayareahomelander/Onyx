@@ -72,13 +72,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "onyx_cuda_rust"
+name = "onyx-grammar"
 version = "0.2.0"
 dependencies = [
- "pyo3",
  "regex",
  "regex-automata",
  "regex-syntax",
+ "serde_json",
+]
+
+[[package]]
+name = "onyx_cuda_rust"
+version = "0.2.0"
+dependencies = [
+ "onyx-grammar",
+ "pyo3",
+]
+
+[[package]]
+name = "onyx_rust"
+version = "0.1.0"
+dependencies = [
+ "onyx-grammar",
+ "pyo3",
+ "regex",
  "serde_json",
 ]
 

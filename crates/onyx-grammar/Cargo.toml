@@ -1,0 +1,13 @@
+[package]
+name = "onyx-grammar"
+version = "0.2.0"
+edition = "2021"
+authors = ["Onyx Team"]
+description = "Pure-Rust grammar constraint engine shared by Onyx backends"
+license = "MIT"
+
+[dependencies]
+regex = "1"
+regex-syntax = "0.8"
+regex-automata = { version = "0.4", features = ["dfa", "dfa-build", "dfa-search", "syntax"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }

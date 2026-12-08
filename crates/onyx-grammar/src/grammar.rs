@@ -3,17 +3,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use pyo3::types::PyByteArray;
-
 use crate::constraint::{ConstraintEngine, ConstraintError, ScanKey};
 use crate::json_engine::JsonEngine;
 use crate::regex_engine::RegexEngine;
 
 /// Scans kept per compiled grammar. A document revisits few distinct states
 /// (13-18 in the measured long-text JSON cases); an entry is a vocabulary bitset.
-const DEFAULT_SCAN_CACHE_ENTRIES: usize = 256;
+pub const DEFAULT_SCAN_CACHE_ENTRIES: usize = 256;
 
 /// One vocabulary scan. `dependent` lists tokens whose validity also depends on
 /// state outside the scan key, with their validity when scanned.
@@ -80,7 +76,6 @@ impl Scan {
     }
 }
 
-#[pyclass(module = "onyx_cuda._rust")]
 pub struct GrammarConstraint {
     vocabulary: Vec<Vec<u8>>,
     initial_engine: Option<Box<dyn ConstraintEngine>>,
@@ -90,10 +85,6 @@ pub struct GrammarConstraint {
     scans: HashMap<ScanKey, Arc<ScanEntry>>,
     scan_order: VecDeque<ScanKey>,
     next_scan_id: u64,
-}
-
-fn constraint_error_to_value_error(error: ConstraintError) -> PyErr {
-    PyValueError::new_err(error.to_string())
 }
 
 impl GrammarConstraint {
@@ -292,99 +283,6 @@ impl GrammarConstraint {
             self.states.remove(&state);
         }
         Ok(())
-    }
-}
-
-#[pymethods]
-impl GrammarConstraint {
-    #[new]
-    #[pyo3(signature = (vocabulary, scan_cache_entries = DEFAULT_SCAN_CACHE_ENTRIES))]
-    fn py_new(vocabulary: Vec<Vec<u8>>, scan_cache_entries: usize) -> PyResult<Self> {
-        Self::with_scan_cache(vocabulary, scan_cache_entries)
-            .map_err(constraint_error_to_value_error)
-    }
-
-    #[pyo3(name = "compile_regex")]
-    fn py_compile_regex(&mut self, pattern: &str) -> PyResult<()> {
-        self.compile_regex(pattern)
-            .map_err(constraint_error_to_value_error)
-    }
-
-    #[pyo3(name = "compile_json_schema")]
-    fn py_compile_json_schema(&mut self, schema: &str) -> PyResult<()> {
-        self.compile_json_schema(schema)
-            .map_err(constraint_error_to_value_error)
-    }
-
-    #[pyo3(name = "init_state")]
-    fn py_init_state(&mut self) -> PyResult<u32> {
-        self.init_state().map_err(constraint_error_to_value_error)
-    }
-
-    #[pyo3(name = "advance_state")]
-    fn py_advance_state(&mut self, state: u32, token_id: usize) -> PyResult<u32> {
-        self.advance_state(state, token_id)
-            .map_err(constraint_error_to_value_error)
-    }
-
-    #[pyo3(name = "get_valid_token_ids")]
-    fn py_get_valid_token_ids(&mut self, state: u32) -> PyResult<Vec<usize>> {
-        self.get_valid_token_ids(state)
-            .map_err(constraint_error_to_value_error)
-    }
-
-    /// (id, count) of the state's valid tokens; equal ids mean equal sets.
-    #[pyo3(name = "scan_valid_tokens")]
-    fn py_scan_valid_tokens(&mut self, state: u32) -> PyResult<(u64, usize)> {
-        self.scan_valid_tokens(state)
-            .map_err(constraint_error_to_value_error)
-    }
-
-    /// One byte per vocabulary token, 1 where the token is not selectable.
-    #[pyo3(name = "blocked_token_mask")]
-    fn py_blocked_token_mask<'py>(
-        &mut self,
-        py: Python<'py>,
-        state: u32,
-    ) -> PyResult<Bound<'py, PyByteArray>> {
-        let mask = self
-            .blocked_token_mask(state)
-            .map_err(constraint_error_to_value_error)?;
-        Ok(PyByteArray::new_bound(py, &mask))
-    }
-
-    #[pyo3(name = "is_match_state")]
-    fn py_is_match_state(&self, state: u32) -> PyResult<bool> {
-        self.is_match_state(state)
-            .map_err(constraint_error_to_value_error)
-    }
-
-    #[pyo3(name = "is_dead_state")]
-    fn py_is_dead_state(&self, state: u32) -> PyResult<bool> {
-        self.is_dead_state(state)
-            .map_err(constraint_error_to_value_error)
-    }
-
-    #[pyo3(name = "reset")]
-    fn py_reset(&mut self) -> PyResult<()> {
-        self.reset().map_err(constraint_error_to_value_error)
-    }
-
-    #[pyo3(name = "vocab_size")]
-    fn py_vocab_size(&self) -> usize {
-        self.vocab_size()
-    }
-
-    #[pyo3(name = "release_state")]
-    fn py_release_state(&mut self, state: u32) -> PyResult<()> {
-        self.release_state(state)
-            .map_err(constraint_error_to_value_error)
-    }
-
-    #[pyo3(name = "release_states")]
-    fn py_release_states(&mut self, states: Vec<u32>) -> PyResult<()> {
-        self.release_states(states)
-            .map_err(constraint_error_to_value_error)
     }
 }
 

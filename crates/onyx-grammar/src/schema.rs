@@ -433,7 +433,8 @@ pub fn schema_pattern(pattern: &str) -> Result<String, ConstraintError> {
             _ => normalized.push(ch),
         }
     }
-    regex::Regex::new(&normalized).map_err(|e| invalid("pattern", e))?;
+    regex::Regex::new(&normalized)
+        .map_err(|e| invalid("pattern", format!("Failed to compile regex: {e}")))?;
     Ok(normalized)
 }
 

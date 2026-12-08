@@ -7,23 +7,14 @@ description = "High-performance grammar constraint engine for Onyx"
 license = "MIT"
 
 [lib]
-name = "_rust"
+name = "onyx_rust"
 crate-type = ["cdylib", "rlib"]
 
 [features]
 extension-module = ["pyo3/extension-module"]
 
 [dependencies]
-pyo3 = { version = "0.22" }
+onyx-grammar = { path = "../crates/onyx-grammar" }
+pyo3 = "0.22"
 regex = "1"
-regex-syntax = "0.8"
-regex-automata = { version = "0.4", features = ["dfa", "dfa-build", "dfa-search", "syntax"] }
 serde_json = "1"
-
-[profile.release]
-lto = true
-codegen-units = 1
-opt-level = 3
-
-[profile.dev]
-opt-level = 1
