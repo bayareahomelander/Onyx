@@ -189,7 +189,12 @@ def engine_lock(model: str) -> asyncio.Lock:
 def ensure_loaded(engine) -> None:
     # Called while owning the engine, so a lazy engine loads exactly once.
     if engine.draft_model is None:
-        engine.load_models()
+        try:
+            engine.load_models()
+        except ValueError as error:
+            # Model loading / tokenizer compatibility errors are server setup
+            # failures, not invalid client requests.
+            raise RuntimeError(f"Failed to load model: {error}") from error
 
 
 def generate_loaded(request: ChatCompletionRequest, engine):

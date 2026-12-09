@@ -76,6 +76,8 @@ def chunks(response):
 
 @pytest.mark.parametrize("reason", ["length", "stop", "grammar_complete"])
 def test_stream_and_collected_contract_match(api, reason):
+    if reason != "length":
+        pytest.importorskip("onyx._rust")
     _, client, _, calls, closed, metrics = api
     metrics["finish_reason"] = reason
     options = payload(json_schema={}, temperature=0, top_p=0.5,
@@ -455,3 +457,19 @@ def test_unexpected_failures_do_not_leak_details(api):
     assert collected.json() == {"detail": "Internal server error"}
     assert chunks(streamed)[-1] == {"error": {"message": "Internal server error", "type": "server_error"}}
     assert secret not in collected.text + streamed.text
+
+
+def test_lazy_model_load_value_error_is_a_server_error(api):
+    _, client, engine, _, _, _ = api
+    detail = "Tokenizer mismatch: token ID 1 is 'a' for the draft but 'b' for the target"
+
+    def fail_load():
+        raise ValueError(detail)
+
+    engine.draft_model, engine.load_models = None, fail_load
+    collected = client.post("/v1/chat/completions", json=payload())
+    streamed = client.post("/v1/chat/completions", json=payload(stream=True))
+    assert collected.status_code == 500
+    assert collected.json() == {"detail": "Internal server error"}
+    assert chunks(streamed)[-1] == {"error": {"message": "Internal server error", "type": "server_error"}}
+    assert detail not in collected.text + streamed.text

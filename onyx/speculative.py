@@ -321,9 +321,13 @@ class SpeculativeEngine:
                 return self._compiled_sample_greedy(logits)
             return _greedy_argmax(logits)
 
-        # Scale each logit's distance from the largest, which is never positive,
-        # so no positive temperature overflows float32 logits to infinity: tied
-        # infinite logits would lose their order, and softmax would make NaN.
+        # Upcast to float32 before scaling: MLX keeps float16 under weak Python
+        # scalar division, where a tiny temperature would underflow to 0.0 and
+        # turn 0.0 / 0.0 at the winning logit into NaN. Scale each logit's
+        # distance from the largest, which is never positive, so no positive
+        # temperature overflows float32 logits to infinity: tied infinite logits
+        # would lose their order, and softmax would make NaN.
+        logits = logits.astype(mx.float32)
         distances = logits - mx.max(logits, axis=-1, keepdims=True)
         scaled_logits = distances / max(temperature, _MIN_TEMPERATURE)
         if top_p >= 1.0:

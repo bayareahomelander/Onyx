@@ -30,6 +30,7 @@ def sampler(monkeypatch):
         return np.argmax(logits, axis=-1)
 
     operations = {
+        "float32": np.float32,
         "max": np.max, "softmax": softmax, "argsort": np.argsort, "cumsum": np.cumsum,
         "take_along_axis": np.take_along_axis, "where": np.where, "full": np.full,
         "random": SimpleNamespace(categorical=categorical),
@@ -39,13 +40,15 @@ def sampler(monkeypatch):
     return speculative.SpeculativeEngine(lazy_load=True, use_compile=False), sampled_from
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
 @pytest.mark.parametrize("top_p", [1.0, 0.9])
 @pytest.mark.parametrize("temperature", [1e-45, 1e-40, 1e-38, float(np.finfo(np.float32).tiny)])
-def test_tiny_temperature_samples_the_most_likely_token(sampler, temperature, top_p):
+def test_tiny_temperature_samples_the_most_likely_token(sampler, dtype, temperature, top_p):
     engine, sampled_from = sampler
-    # Divided by a tiny temperature, these float32 logits would overflow to
-    # +inf and tie, and softmax over infinities would make NaN probabilities.
-    logits = np.array([[29.0, 30.5, -np.inf, 12.0]], dtype=np.float32)
+    # Divided by a tiny temperature, float32 logits would overflow to +inf and
+    # tie (making softmax NaN), and float16 logits without upcasting would
+    # underflow the divisor to 0.0 (turning 0.0 / 0.0 at the winner into NaN).
+    logits = np.array([[29.0, 30.5, -np.inf, 12.0]], dtype=dtype)
 
     with np.errstate(over="ignore"):
         token = engine._sample_token(logits, temperature=temperature, top_p=top_p)
