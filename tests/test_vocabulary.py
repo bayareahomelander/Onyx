@@ -117,7 +117,7 @@ def test_engine_sizes_vocabulary_to_the_logits_both_models_share(monkeypatch, wi
         weight = SimpleNamespace(shape=(width, 8))
         return SimpleNamespace(model=SimpleNamespace(embed_tokens=SimpleNamespace(weight=weight)))
 
-    loaded = {"draft": (model(widths[0]), tokenizer), "target": (model(widths[1]), None)}
+    loaded = {"draft": (model(widths[0]), tokenizer), "target": (model(widths[1]), tokenizer)}
     monkeypatch.setattr(speculative, "load", lambda path: loaded[path])
     engine = speculative.SpeculativeEngine(
         draft_model_path="draft", target_model_path="target", lazy_load=True, use_compile=False

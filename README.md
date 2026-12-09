@@ -66,6 +66,10 @@ constrained output; see the [Windows example](onyx_cuda/README.md#example).
 
 The default Mac model pair remains the 4-bit 0.5B draft / 1.5B target. Selecting
 `onyx-speculative-8b` loads the 8B target lazily. Both API modes still use gamma 4.
+The target's tokenizer formats, encodes and decodes every request, so the 8B
+target gets Qwen3's chat template with thinking turned off; the Qwen2.5 draft
+reads the same token IDs. A pair whose shared token IDs name different tokens
+fails to load.
 These API changes do **not** alter the independent CUDA service contract.
 
 `stop` takes a list of non-empty strings. It cannot be combined with `regex`

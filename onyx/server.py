@@ -345,6 +345,7 @@ def resolve_stop_tokens(
 
 
 def prepare_generation(request: ChatCompletionRequest, engine) -> dict:
+    # engine.tokenizer is the target model's, so its chat template applies.
     return dict(
         prompt=format_messages_for_engine(request.messages, engine.tokenizer),
         max_tokens=request.max_tokens, gamma=4,

@@ -1,7 +1,8 @@
 """Token ID to raw UTF-8 byte vocabulary for grammar constraints, independent of MLX.
 
 Mirrors onyx_cuda's vocabulary mapping: a grammar must see the bytes a token
-adds to the output, not the text that token decodes to on its own.
+adds to the output, not the text that token decodes to on its own. Also checks
+that a draft model can read the target tokenizer's token IDs.
 """
 
 import json
@@ -80,3 +81,39 @@ def token_byte_vocabulary(tokenizer, logits_vocab_size: Optional[int] = None) ->
         if "�" not in text:
             token_bytes[token_id] = text.encode("utf-8")
     return token_bytes
+
+
+def _tokens_by_id(tokenizer) -> Optional[Dict[int, str]]:
+    get_vocab = getattr(tokenizer, "get_vocab", None)
+    if get_vocab is None:
+        return None  # a stand-in tokenizer without a vocabulary to compare
+    return {token_id: token for token, token_id in get_vocab().items()}
+
+
+def require_compatible_draft(draft_tokenizer, target_tokenizer, logits_vocab_size: int) -> None:
+    """Require the draft to read the target's token IDs as the same tokens.
+
+    The target's tokenizer alone formats, encodes and decodes text, so the
+    draft reads and proposes the target's IDs, which must fit the logits both
+    models share. The target may define tokens the draft lacks, such as
+    Qwen3's <think> over a Qwen2.5 draft: the draft reads those IDs through
+    embedding rows it never trained, and the target verifies every proposal.
+    Chat templates and EOS conventions may differ. An ID both tokenizers
+    define must name the same token, or the draft would read the wrong text.
+    """
+    draft_tokens = _tokens_by_id(draft_tokenizer)
+    target_tokens = _tokens_by_id(target_tokenizer)
+    if draft_tokens is None or target_tokens is None:
+        return
+    if target_tokens and max(target_tokens) >= logits_vocab_size:
+        raise ValueError(
+            f"Tokenizer mismatch: target token ID {max(target_tokens)} is past the "
+            f"{logits_vocab_size} logits both models share"
+        )
+    for token_id, token in sorted(draft_tokens.items()):
+        target_token = target_tokens.get(token_id, token)
+        if target_token != token:
+            raise ValueError(
+                f"Tokenizer mismatch: token ID {token_id} is {token!r} for the draft "
+                f"but {target_token!r} for the target"
+            )

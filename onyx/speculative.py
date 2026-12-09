@@ -20,7 +20,7 @@ from onyx.cache import PagedKVCache, make_paged_cache
 
 import onyx
 from onyx.output import finish_reason, TokenTextStream
-from onyx.vocabulary import token_byte_vocabulary
+from onyx.vocabulary import require_compatible_draft, token_byte_vocabulary
 
 # The smallest normal float32: a smaller positive temperature could round to
 # zero, or flush to zero on the GPU, when it divides float32 logits.
@@ -173,7 +173,7 @@ class SpeculativeEngine:
         
         self.draft_model: Optional[nn.Module] = None
         self.target_model: Optional[nn.Module] = None
-        self.tokenizer = None
+        self.tokenizer = None  # the target model's; see load_models
         
         self.draft_cache: Optional[List] = None
         self.target_cache: Optional[List] = None
@@ -186,19 +186,27 @@ class SpeculativeEngine:
             self.load_models()
     
     def load_models(self) -> Tuple[float, float]:
-        """load both models and return a tuple of (draft_load_time, target_load_time)"""
+        """load both models and return a tuple of (draft_load_time, target_load_time)
+
+        The target's tokenizer becomes the engine's only tokenizer: its chat
+        template formats prompts, and it encodes them, names the EOS token,
+        defines the grammar bytes and decodes output. The draft reads and
+        proposes the same token IDs, so Qwen3's thinking switch reaches a
+        Qwen3 target even with a Qwen2.5 draft. Nothing is kept unless both
+        models pass the checks below.
+        """
         start = time.perf_counter()
-        self.draft_model, self.tokenizer = load(self.draft_model_path)
+        draft_model, draft_tokenizer = load(self.draft_model_path)
         self._draft_load_time = time.perf_counter() - start
         print(f"  Draft loaded in {self._draft_load_time:.2f}s")
         
         start = time.perf_counter()
-        self.target_model, target_tokenizer = load(self.target_model_path)
+        target_model, target_tokenizer = load(self.target_model_path)
         self._target_load_time = time.perf_counter() - start
         print(f"  Target loaded in {self._target_load_time:.2f}s")
         
-        draft_vocab = self.draft_model.model.embed_tokens.weight.shape[0]
-        target_vocab = self.target_model.model.embed_tokens.weight.shape[0]
+        draft_vocab = draft_model.model.embed_tokens.weight.shape[0]
+        target_vocab = target_model.model.embed_tokens.weight.shape[0]
         if draft_vocab != target_vocab:
             min_vocab = min(draft_vocab, target_vocab)
             max_vocab = max(draft_vocab, target_vocab)
@@ -208,12 +216,17 @@ class SpeculativeEngine:
                 )
             print(f"  Note: vocab size differs (draft={draft_vocab}, target={target_vocab})")
             print(f"        Using common vocabulary subset ({min_vocab} tokens)")
+        shared_vocab = min(draft_vocab, target_vocab)
+        require_compatible_draft(draft_tokenizer, target_tokenizer, shared_vocab)
+        # The raw bytes each logits position adds to the output. Grammar tokens
+        # must exist in both models' logits.
+        vocab_bytes = token_byte_vocabulary(target_tokenizer, shared_vocab)
+        
+        self.draft_model, self.target_model = draft_model, target_model
+        self.tokenizer, self.vocab_bytes = target_tokenizer, vocab_bytes
         
         print(f"  Cache mode: {self.cache_mode}" + 
               (f" (block_size={self.block_size})" if self.cache_mode == "paged" else ""))
-        
-        # Grammar tokens must exist in both models' logits.
-        self._build_vocab_bytes(min(draft_vocab, target_vocab))
         
         if self.compile_active:
             print("  JIT optimization: compiled sampling helpers active")
@@ -255,10 +268,6 @@ class SpeculativeEngine:
             "compile_requested": self.compile_requested,
             "compile_reason": self.compile_reason,
         }
-    
-    def _build_vocab_bytes(self, logits_vocab_size: Optional[int] = None) -> None:
-        """Map each logits position to the raw bytes its token adds to the output."""
-        self.vocab_bytes = token_byte_vocabulary(self.tokenizer, logits_vocab_size)
     
     def _reset_caches(self) -> None:
         """reset KV caches for both models"""
