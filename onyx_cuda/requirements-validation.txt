@@ -1,5 +1,5 @@
-# Windows x64 / Python 3.12 validation constraints. Install Torch's cu124
-# wheel explicitly, as in the README setup.
+# Windows and Linux x64 / Python 3.12 validation constraints. Install Torch's
+# cu124 wheel explicitly (or cpu wheel for non-GPU CI), as in the README setup.
 accelerate==1.12.0
 annotated-doc==0.0.5
 annotated-types==0.8.0

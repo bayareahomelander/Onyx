@@ -27,6 +27,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RUSTUP_TOOLCHAIN: "1.96.1"
+
 jobs:
   tests:
     runs-on: windows-2022
@@ -35,17 +38,15 @@ jobs:
       run:
         shell: pwsh
         working-directory: onyx_cuda
-    env:
-      RUSTUP_TOOLCHAIN: "1.96.1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12.10"
           architecture: x64
       - name: Build and install package
         run: |
-          rustup toolchain install 1.96.1 --profile minimal --target x86_64-pc-windows-msvc
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # A virtual environment keeps the runner's own tools, such as pipx, out of pip check.
           python -m venv .venv
@@ -65,7 +66,7 @@ jobs:
           cargo check --locked -p onyx_cuda_rust --features extension-module
       - name: Test Python package
         run: .\.venv\Scripts\python.exe -m pytest tests -m "not gpu" --strict-markers -q --junitxml=validation/pytest.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: windows-test-results
@@ -78,16 +79,14 @@ jobs:
       run:
         shell: bash
         working-directory: onyx_cuda
-    env:
-      RUSTUP_TOOLCHAIN: "1.96.1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Build and install package
         run: |
-          rustup toolchain install 1.96.1 --profile minimal
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
           # A virtual environment keeps the runner's own tools, such as pipx, out of pip check.
           python -m venv .venv
           .venv/bin/python -m pip install -c requirements-validation.txt torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
@@ -95,7 +94,7 @@ jobs:
           .venv/bin/python -m pip check
       - name: Test Python package
         run: .venv/bin/python -m pytest tests -m "not gpu" --strict-markers -q --junitxml=validation/pytest.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: linux-test-results
@@ -105,15 +104,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      RUSTUP_TOOLCHAIN: "1.96.1"
       RUSTFLAGS: "-D warnings"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install Rust toolchain
-        run: rustup toolchain install 1.96.1 --profile minimal
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Test Rust workspace
         run: |
           export PYO3_PYTHON="$(which python3)"

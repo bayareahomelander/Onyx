@@ -90,9 +90,9 @@ def real_byte_level_tokenizer():
 
 
 def test_real_byte_level_tokenizer_round_trips_text_bytes():
+    tokenizer = real_byte_level_tokenizer()
     from transformers.convert_slow_tokenizer import bytes_to_unicode
 
-    tokenizer = real_byte_level_tokenizer()
     assert _BYTE_DECODER == {character: byte for byte, character in bytes_to_unicode().items()}
     text = "héllo wörld 🚀 <tool_call> €"
     ids = tokenizer.encode(text, add_special_tokens=False)
