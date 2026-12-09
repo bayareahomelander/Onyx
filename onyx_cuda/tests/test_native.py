@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 
 import pytest
 
@@ -143,3 +145,50 @@ def test_plain_string_positions_reuse_one_scan_id():
         if index >= 8:
             ids.add(constraint.scan_valid_tokens(state)[0])
     assert len(ids) == 1
+
+
+# Determinizing these takes roughly 0.1 s in a release build.
+SLOW_PATTERN = "(a|b)*a(a|b){%d}"
+
+
+def _slow_schema(repeat):
+    return json.dumps({"type": "string", "pattern": SLOW_PATTERN % repeat})
+
+
+@pytest.mark.parametrize(
+    "work",
+    [
+        lambda: _rust.CompiledGrammar.regex(SLOW_PATTERN % 16),
+        lambda: _rust.CompiledGrammar.json_schema(_slow_schema(12)),
+        lambda: _rust.GrammarConstraint([b"a"]).compile_regex(SLOW_PATTERN % 16),
+        lambda: _rust.GrammarConstraint([b"a"]).compile_json_schema(_slow_schema(12)),
+        lambda: _rust.validate_json_schema(_slow_schema(14)),
+        lambda: _rust.validate_json_output(_slow_schema(14), '"ab"'),
+    ],
+    ids=["compiled_regex", "compiled_schema", "compile_regex", "compile_json_schema",
+         "validate_json_schema", "validate_json_output"],
+)
+def test_native_compilation_and_validation_release_the_gil(work):
+    started = threading.Event()
+    call = []
+
+    def run():
+        started.set()
+        call.append(time.perf_counter())
+        try:
+            work()
+        except ValueError:
+            pass  # The output does not match; validating it was the work.
+        call.append(time.perf_counter())
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    assert started.wait(5)
+    ticks = []
+    while worker.is_alive():
+        ticks.append(time.perf_counter())
+        time.sleep(0.001)
+    worker.join()
+    begin, end = call
+    # Holding the GIL, the call would leave this thread no turn until it returned.
+    assert sum(begin < tick < end for tick in ticks) >= 5, (end - begin, len(ticks))

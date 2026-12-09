@@ -3,7 +3,7 @@
 import math
 import time
 from collections.abc import Iterator
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import torch
 from transformers import PreTrainedModel
@@ -13,6 +13,9 @@ from onyx_cuda.cache import CacheState
 from onyx_cuda.masking import TokenMask, apply_grammar_mask, grammar_argmax
 from onyx_cuda.prefill import prefill
 from onyx_cuda.vocabulary import TokenByteVocabulary
+
+if TYPE_CHECKING:
+    from onyx_cuda._rust import CompiledGrammar
 
 
 class GenerationResult(NamedTuple):
@@ -146,13 +149,20 @@ def _validate_grammar_request(
     regex: str | None,
     token_byte_vocabulary: TokenByteVocabulary | None,
     json_schema: str | None,
+    grammar: "CompiledGrammar | None" = None,
 ) -> bool:
     if regex is not None and json_schema is not None:
         raise ValueError("regex and json_schema are mutually exclusive")
     grammar_requested = regex is not None or json_schema is not None
     if grammar_requested and token_byte_vocabulary is None:
         raise ValueError("token_byte_vocabulary is required when a grammar is set")
-    if json_schema is not None:
+    if grammar is not None:
+        # Compiling validated it, as the server does before taking the engine
+        # lock; installing it must still constrain to the requested grammar.
+        requested = ("regex", regex) if regex is not None else ("json_schema", json_schema)
+        if (grammar.kind, grammar.source) != requested:
+            raise ValueError("grammar must be compiled from the requested regex or json_schema")
+    elif json_schema is not None:
         from onyx_cuda import _rust
 
         _rust.validate_json_schema(json_schema)
@@ -167,7 +177,9 @@ def _validate_json_result(
     text = b"".join(token_byte_vocabulary.token_bytes[token_id] for token_id in token_ids).decode(
         "utf-8"
     )
-    _rust.validate_json_output(json_schema, text)
+    # The schema was validated before generation. Skipping its checks avoids
+    # rebuilding pattern DFAs, which matching the output does not use.
+    _rust.validate_json_output(json_schema, text, schema_validated=True)
 
 
 def _grammar_choices(constraint, grammar_state: int, eos_token_ids: list[int]) -> list[int]:
@@ -247,6 +259,7 @@ def _initialize_grammar_constraint(
     token_byte_vocabulary: TokenByteVocabulary,
     json_schema: str | None,
     device: torch.device | None = None,
+    grammar: "CompiledGrammar | None" = None,
 ):
     from onyx_cuda import _rust
 
@@ -254,7 +267,9 @@ def _initialize_grammar_constraint(
     if len(token_bytes) != logits_vocab_size:
         raise ValueError("token_byte_vocabulary must match the model logits width")
     constraint = _rust.GrammarConstraint(token_bytes)
-    if json_schema is not None:
+    if grammar is not None:
+        constraint.install_grammar(grammar)
+    elif json_schema is not None:
         constraint.compile_json_schema(json_schema)
     else:
         constraint.compile_regex(regex)
@@ -276,10 +291,15 @@ def generate_token_events(
     regex: str | None = None,
     token_byte_vocabulary: TokenByteVocabulary | None = None,
     json_schema: str | None = None,
+    grammar: "CompiledGrammar | None" = None,
 ) -> Iterator[AcceptedTokenEvent | GenerationFinishedEvent]:
-    """Generate at most max_tokens with greedy or top-p sampling."""
+    """Generate at most max_tokens with greedy or top-p sampling.
+
+    grammar, when given, is regex or json_schema already compiled with
+    ``_rust.CompiledGrammar``; it is installed rather than compiled again.
+    """
     _validate_generation_options(max_tokens, temperature, top_p, seed)
-    grammar_requested = _validate_grammar_request(regex, token_byte_vocabulary, json_schema)
+    grammar_requested = _validate_grammar_request(regex, token_byte_vocabulary, json_schema, grammar)
 
     if isinstance(eos_token_ids, int):
         eos_token_ids = [eos_token_ids]
@@ -325,6 +345,7 @@ def generate_token_events(
                 token_byte_vocabulary,
                 json_schema,
                 logits.device,
+                grammar,
             )
             if compile_started_at is not None:
                 grammar_compile_seconds = time.perf_counter() - compile_started_at
@@ -447,6 +468,7 @@ def generate_tokens(
     regex: str | None = None,
     token_byte_vocabulary: TokenByteVocabulary | None = None,
     json_schema: str | None = None,
+    grammar: "CompiledGrammar | None" = None,
 ) -> GenerationResult:
     """Collect the same incremental loop used by sampled streaming."""
     events = generate_token_events(
@@ -462,6 +484,7 @@ def generate_tokens(
         regex=regex,
         token_byte_vocabulary=token_byte_vocabulary,
         json_schema=json_schema,
+        grammar=grammar,
     )
     try:
         for event in events:

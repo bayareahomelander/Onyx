@@ -2,7 +2,7 @@
 
 import time
 from collections.abc import Iterable, Iterator, Sequence
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 from transformers import PreTrainedModel
@@ -28,6 +28,9 @@ from onyx_cuda.generation import (
 from onyx_cuda.masking import grammar_argmax
 from onyx_cuda.prefill import prefill
 from onyx_cuda.vocabulary import TokenByteVocabulary
+
+if TYPE_CHECKING:
+    from onyx_cuda._rust import CompiledGrammar
 
 
 class ProposalResult(NamedTuple):
@@ -382,13 +385,18 @@ def generate_speculative_events(
     regex: str | None = None,
     token_byte_vocabulary: TokenByteVocabulary | None = None,
     json_schema: str | None = None,
+    grammar: "CompiledGrammar | None" = None,
 ) -> Iterator[AcceptedTokenEvent | GenerationFinishedEvent]:
-    """Yield accepted tokens and one terminal result from one generation loop."""
+    """Yield accepted tokens and one terminal result from one generation loop.
+
+    grammar, when given, is regex or json_schema already compiled with
+    ``_rust.CompiledGrammar``; it is installed rather than compiled again.
+    """
     if isinstance(gamma, bool) or not isinstance(gamma, int) or gamma < 0:
         raise ValueError("gamma must be a nonnegative integer (0 disables speculation)")
     _validate_generation_options(max_tokens, temperature, top_p, seed)
-    grammar_requested = _validate_grammar_request(regex, token_byte_vocabulary, json_schema)
     if gamma == 0 or temperature > 0:
+        # The target-only loop validates the grammar request itself.
         yield from generate_token_events(
             target_model,
             prompt_token_ids,
@@ -402,9 +410,11 @@ def generate_speculative_events(
             regex=regex,
             token_byte_vocabulary=token_byte_vocabulary,
             json_schema=json_schema,
+            grammar=grammar,
         )
         return
 
+    grammar_requested = _validate_grammar_request(regex, token_byte_vocabulary, json_schema, grammar)
     if draft_model is None:
         raise ValueError("draft_model is required when speculation is enabled")
 
@@ -457,6 +467,7 @@ def generate_speculative_events(
                 token_byte_vocabulary,
                 json_schema,
                 target_prefill.logits.device,
+                grammar,
             )
             if compile_started_at is not None:
                 grammar_compile_seconds = time.perf_counter() - compile_started_at
@@ -728,6 +739,7 @@ def generate_speculative(
     regex: str | None = None,
     token_byte_vocabulary: TokenByteVocabulary | None = None,
     json_schema: str | None = None,
+    grammar: "CompiledGrammar | None" = None,
 ) -> GenerationResult:
     """Collect the shared event stream into the established result shape."""
     accepted_token_ids = []
@@ -746,6 +758,7 @@ def generate_speculative(
         regex=regex,
         token_byte_vocabulary=token_byte_vocabulary,
         json_schema=json_schema,
+        grammar=grammar,
     )
     try:
         for event in events:

@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Changes
+
+- Compiling a request's regex or JSON Schema no longer stalls the server. It
+  runs in a worker thread, and the native engine releases the Python GIL while
+  it builds DFAs, scans the vocabulary, and validates, so other requests and
+  open streams stay responsive while a large pattern compiles. An invalid
+  grammar still returns HTTP 400 before generation or streaming starts.
+- Each request compiles its grammar once, before it waits for the model,
+  instead of again during generation. A JSON Schema `pattern` was compiled up
+  to six times per request, nine for greedy `n=4`, and output validation no
+  longer compiles patterns at all. A greedy request with `n` above 1 decodes
+  and validates its output once.
+
 ## 0.2.0 - 2026-12-07
 
 Wider JSON Schema support: Pydantic models with nested models, optional

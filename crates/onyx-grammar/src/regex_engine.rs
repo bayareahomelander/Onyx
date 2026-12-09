@@ -40,7 +40,24 @@ fn compile_error(error: impl std::fmt::Display) -> ConstraintError {
     ConstraintError::CompilationError(format!("Failed to compile regex: {error}"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static DFA_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// DFAs determinized on this thread, so tests can prove each is built once.
+#[cfg(test)]
+pub(crate) fn dfa_builds() -> usize {
+    DFA_BUILDS.with(std::cell::Cell::get)
+}
+
+fn count_dfa_build() {
+    #[cfg(test)]
+    DFA_BUILDS.with(|builds| builds.set(builds.get() + 1));
+}
+
 pub fn compile_pattern_dfa(pattern: &str) -> Result<CompiledDfa, String> {
+    count_dfa_build();
     let dfa = dense::Builder::new()
         .configure(dfa_config())
         .build(pattern)
@@ -61,37 +78,41 @@ fn schema_pattern_search(normalized: &str) -> String {
 
 /// Reject a normalized schema pattern that no string satisfies within
 /// minLength and maxLength, so generation never opens a string it can never
-/// close.
+/// close. `StringPattern::compile` gives the same verdict and keeps the DFA;
+/// this check builds completion tables only when the lengths need them.
 pub fn check_pattern_satisfiable(
     normalized: &str,
     min_length: Option<usize>,
     max_length: Option<usize>,
 ) -> Result<(), String> {
     let compiled = compile_pattern_dfa(&schema_pattern_search(normalized))?;
-    let Some(bytes) = shortest_match_bytes(&compiled.dfa, compiled.initial_state) else {
-        return Err("pattern can never match".to_string());
-    };
+    let bytes = shortest_match(&compiled)?;
     if min_length.is_some_and(|minimum| minimum > 0) {
-        // Matching lengths can have gaps, such as 1 and 4 for `^(A|BBBB)$`,
-        // so only the per-count rows decide.
-        let pattern = StringPattern::from_compiled(compiled, min_length, max_length);
-        return if pattern.can_finish(pattern.initial_state, 0) {
-            Ok(())
-        } else {
-            Err("pattern cannot match a string within minLength and maxLength".to_string())
-        };
+        return StringPattern::from_compiled(compiled, min_length, max_length).check_min_length();
     }
     // Characters never outnumber bytes, so the cheap byte search usually decides.
     let Some(maximum) = max_length.filter(|&maximum| bytes > maximum) else {
         return Ok(());
     };
     let graph = CharacterGraph::new(&compiled.dfa, compiled.initial_state);
-    match completion_lengths(&compiled.dfa, &graph)[0] {
-        characters if characters != usize::MAX && characters > maximum => Err(format!(
+    // Index 0 is the initial state.
+    check_max_length(completion_lengths(&compiled.dfa, &graph)[0], maximum)
+}
+
+/// Bytes in the shortest matching input, or why there is none.
+fn shortest_match(compiled: &CompiledDfa) -> Result<usize, String> {
+    shortest_match_bytes(&compiled.dfa, compiled.initial_state)
+        .ok_or_else(|| "pattern can never match".to_string())
+}
+
+/// `characters` is the fewest characters a match needs; usize::MAX when unknown.
+fn check_max_length(characters: usize, maximum: usize) -> Result<(), String> {
+    if characters != usize::MAX && characters > maximum {
+        return Err(format!(
             "pattern needs at least {characters} characters, more than maxLength"
-        )),
-        _ => Ok(()),
+        ));
     }
+    Ok(())
 }
 
 /// Bytes in the shortest input that reaches a match at the end of input, by
@@ -141,10 +162,36 @@ pub struct StringPattern {
 }
 
 impl StringPattern {
-    pub fn new(normalized: &str, min_length: Option<usize>, max_length: Option<usize>) -> Self {
-        let compiled = compile_pattern_dfa(&schema_pattern_search(normalized))
-            .expect("validated pattern DFA");
-        Self::from_compiled(compiled, min_length, max_length)
+    /// Compile a normalized schema pattern with one DFA construction, rejecting
+    /// it exactly as `check_pattern_satisfiable` would.
+    pub fn compile(
+        normalized: &str,
+        min_length: Option<usize>,
+        max_length: Option<usize>,
+    ) -> Result<Self, String> {
+        let compiled = compile_pattern_dfa(&schema_pattern_search(normalized))?;
+        let bytes = shortest_match(&compiled)?;
+        let pattern = Self::from_compiled(compiled, min_length, max_length);
+        if min_length.is_some_and(|minimum| minimum > 0) {
+            pattern.check_min_length()?;
+        } else if let Some(maximum) = max_length.filter(|&maximum| bytes > maximum) {
+            let characters = pattern
+                .indices
+                .get(&pattern.initial_state)
+                .map_or(usize::MAX, |&index| pattern.remaining[index]);
+            check_max_length(characters, maximum)?;
+        }
+        Ok(pattern)
+    }
+
+    /// Matching lengths can have gaps, such as 1 and 4 for `^(A|BBBB)$`, so
+    /// with a minimum only the per-count rows decide.
+    fn check_min_length(&self) -> Result<(), String> {
+        if self.can_finish(self.initial_state, 0) {
+            Ok(())
+        } else {
+            Err("pattern cannot match a string within minLength and maxLength".to_string())
+        }
     }
 
     fn from_compiled(
@@ -425,15 +472,17 @@ fn live_states(dfa: &dense::DFA<Vec<u32>>, initial: StateID) -> Vec<bool> {
     live
 }
 
-pub struct RegexEngine {
-    vocabulary: Arc<Vec<Vec<u8>>>,
+/// A regex determinized without a vocabulary. Compiling is the expensive step;
+/// every engine built from it shares the DFA.
+#[derive(Clone)]
+pub struct CompiledRegex {
     dfa: Arc<dense::DFA<Vec<u32>>>,
     live: Arc<Vec<bool>>,
-    current_state: StateID,
+    initial_state: StateID,
 }
 
-impl RegexEngine {
-    pub fn new(vocabulary: Vec<Vec<u8>>, pattern: &str) -> Result<Self, ConstraintError> {
+impl CompiledRegex {
+    pub fn new(pattern: &str) -> Result<Self, ConstraintError> {
         // Anchor the parsed pattern rather than the text: splicing it into
         // `\A(?:...)\z` accepts unbalanced input such as `a)|(b`, and a
         // trailing `(?x)` comment would swallow the closing anchor.
@@ -443,6 +492,7 @@ impl RegexEngine {
             .configure(thompson::Config::new().which_captures(thompson::WhichCaptures::None))
             .build_from_hir(&hir)
             .map_err(compile_error)?;
+        count_dfa_build();
         let dfa = dense::Builder::new()
             .configure(dfa_config())
             .build_from_nfa(&nfa)
@@ -453,17 +503,46 @@ impl RegexEngine {
             ConstraintError::CompilationError(format!("Failed to get start state: {error}"))
         })?;
 
-        let engine = Self {
-            vocabulary: Arc::new(vocabulary),
-            live: Arc::new(live_states(&dfa, initial_state)),
-            dfa: Arc::new(dfa),
-            current_state: initial_state,
-        };
+        let live = live_states(&dfa, initial_state);
         // Reject before any model work instead of failing at the first token.
-        if !engine.is_live(initial_state) {
+        if !live
+            .get(initial_state.as_usize() >> dfa.stride2())
+            .copied()
+            .unwrap_or(false)
+        {
             return Err(compile_error("pattern can never match"));
         }
-        Ok(engine)
+        Ok(Self {
+            dfa: Arc::new(dfa),
+            live: Arc::new(live),
+            initial_state,
+        })
+    }
+}
+
+pub struct RegexEngine {
+    vocabulary: Arc<Vec<Vec<u8>>>,
+    dfa: Arc<dense::DFA<Vec<u32>>>,
+    live: Arc<Vec<bool>>,
+    current_state: StateID,
+}
+
+impl RegexEngine {
+    pub fn new(vocabulary: Vec<Vec<u8>>, pattern: &str) -> Result<Self, ConstraintError> {
+        Ok(Self::from_compiled(
+            Arc::new(vocabulary),
+            &CompiledRegex::new(pattern)?,
+        ))
+    }
+
+    /// An engine at the pattern's start; shares the compiled DFA and vocabulary.
+    pub fn from_compiled(vocabulary: Arc<Vec<Vec<u8>>>, compiled: &CompiledRegex) -> Self {
+        Self {
+            vocabulary,
+            dfa: Arc::clone(&compiled.dfa),
+            live: Arc::clone(&compiled.live),
+            current_state: compiled.initial_state,
+        }
     }
 
     fn is_live(&self, state: StateID) -> bool {

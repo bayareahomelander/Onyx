@@ -4,8 +4,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use crate::constraint::{ConstraintEngine, ConstraintError, ScanKey};
-use crate::json_engine::JsonEngine;
-use crate::regex_engine::RegexEngine;
+use crate::json_engine::{CompiledJsonSchema, JsonEngine};
+use crate::regex_engine::{CompiledRegex, RegexEngine};
 
 /// Scans kept per compiled grammar. A document revisits few distinct states
 /// (13-18 in the measured long-text JSON cases); an entry is a vocabulary bitset.
@@ -76,8 +76,36 @@ impl Scan {
     }
 }
 
+/// A regex or JSON schema compiled without a vocabulary. Compiling is the
+/// expensive step; installing into a constraint only shares the result, so one
+/// compilation can validate a request and then serve its generation.
+#[derive(Clone)]
+pub enum CompiledGrammar {
+    Regex(CompiledRegex),
+    JsonSchema(CompiledJsonSchema),
+}
+
+impl CompiledGrammar {
+    pub fn regex(pattern: &str) -> Result<Self, ConstraintError> {
+        CompiledRegex::new(pattern).map(Self::Regex)
+    }
+
+    pub fn json_schema(schema: &str) -> Result<Self, ConstraintError> {
+        CompiledJsonSchema::new(schema).map(Self::JsonSchema)
+    }
+}
+
+// Python bindings compile and scan with the GIL released, which moves a
+// constraint to another thread and shares compiled grammars between threads.
+const _: () = {
+    const fn thread_safe<T: Send + Sync>() {}
+    thread_safe::<GrammarConstraint>();
+    thread_safe::<CompiledGrammar>();
+};
+
 pub struct GrammarConstraint {
-    vocabulary: Vec<Vec<u8>>,
+    // Shared with every installed engine rather than copied per compilation.
+    vocabulary: Arc<Vec<Vec<u8>>>,
     initial_engine: Option<Box<dyn ConstraintEngine>>,
     states: HashMap<u32, Box<dyn ConstraintEngine>>,
     next_state_id: u32,
@@ -135,7 +163,7 @@ impl GrammarConstraint {
         }
 
         Ok(Self {
-            vocabulary,
+            vocabulary: Arc::new(vocabulary),
             initial_engine: None,
             states: HashMap::new(),
             next_state_id: 1,
@@ -147,15 +175,26 @@ impl GrammarConstraint {
     }
 
     pub fn compile_regex(&mut self, pattern: &str) -> Result<(), ConstraintError> {
-        let engine = RegexEngine::new(self.vocabulary.clone(), pattern)?;
-        self.install_engine(Box::new(engine));
+        self.install(&CompiledGrammar::regex(pattern)?);
         Ok(())
     }
 
     pub fn compile_json_schema(&mut self, schema: &str) -> Result<(), ConstraintError> {
-        let engine = JsonEngine::new(self.vocabulary.clone(), schema)?;
-        self.install_engine(Box::new(engine));
+        self.install(&CompiledGrammar::json_schema(schema)?);
         Ok(())
+    }
+
+    /// Replace the grammar with an already compiled one, as compiling it here
+    /// would; previous state handles become invalid.
+    pub fn install(&mut self, grammar: &CompiledGrammar) {
+        let vocabulary = Arc::clone(&self.vocabulary);
+        let engine: Box<dyn ConstraintEngine> = match grammar {
+            CompiledGrammar::Regex(regex) => Box::new(RegexEngine::from_compiled(vocabulary, regex)),
+            CompiledGrammar::JsonSchema(schema) => {
+                Box::new(JsonEngine::from_compiled(vocabulary, schema))
+            }
+        };
+        self.install_engine(engine);
     }
 
     pub fn init_state(&mut self) -> Result<u32, ConstraintError> {

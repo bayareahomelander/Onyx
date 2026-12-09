@@ -37,18 +37,19 @@ impl GrammarConstraint {
         })
     }
 
-    fn compile_regex(&mut self, pattern: &str) -> PyResult<()> {
-        self.inner
-            .compile_regex(pattern)
+    // Heavy methods release the GIL around the borrowed engine and arguments.
+    fn compile_regex(&mut self, py: Python<'_>, pattern: &str) -> PyResult<()> {
+        let inner = &mut self.inner;
+        py.allow_threads(|| inner.compile_regex(pattern))
             .map_err(constraint_error_to_value_error)?;
         self.pattern = Some(pattern.to_string());
         self.engine_type = Some("regex");
         Ok(())
     }
 
-    fn compile_json_schema(&mut self, schema: &str) -> PyResult<()> {
-        self.inner
-            .compile_json_schema(schema)
+    fn compile_json_schema(&mut self, py: Python<'_>, schema: &str) -> PyResult<()> {
+        let inner = &mut self.inner;
+        py.allow_threads(|| inner.compile_json_schema(schema))
             .map_err(constraint_error_to_value_error)?;
         self.pattern = Some(schema.to_string());
         self.engine_type = Some("json_schema");
@@ -67,16 +68,16 @@ impl GrammarConstraint {
             .map_err(constraint_error_to_value_error)
     }
 
-    fn get_valid_token_ids(&mut self, state: u32) -> PyResult<Vec<usize>> {
-        self.inner
-            .get_valid_token_ids(state)
+    fn get_valid_token_ids(&mut self, py: Python<'_>, state: u32) -> PyResult<Vec<usize>> {
+        let inner = &mut self.inner;
+        py.allow_threads(|| inner.get_valid_token_ids(state))
             .map_err(constraint_error_to_value_error)
     }
 
     /// (id, count) of the state's valid tokens; equal ids mean equal sets.
-    fn scan_valid_tokens(&mut self, state: u32) -> PyResult<(u64, usize)> {
-        self.inner
-            .scan_valid_tokens(state)
+    fn scan_valid_tokens(&mut self, py: Python<'_>, state: u32) -> PyResult<(u64, usize)> {
+        let inner = &mut self.inner;
+        py.allow_threads(|| inner.scan_valid_tokens(state))
             .map_err(constraint_error_to_value_error)
     }
 
@@ -86,9 +87,9 @@ impl GrammarConstraint {
         py: Python<'py>,
         state: u32,
     ) -> PyResult<Bound<'py, PyByteArray>> {
-        let mask = self
-            .inner
-            .blocked_token_mask(state)
+        let inner = &mut self.inner;
+        let mask = py
+            .allow_threads(|| inner.blocked_token_mask(state))
             .map_err(constraint_error_to_value_error)?;
         Ok(PyByteArray::new_bound(py, &mask))
     }
@@ -150,13 +151,15 @@ impl GrammarConstraint {
 }
 
 #[pyfunction]
-fn validate_json_schema(schema: &str) -> PyResult<()> {
-    onyx_grammar::validate_json_schema(schema).map_err(PyValueError::new_err)
+fn validate_json_schema(py: Python<'_>, schema: &str) -> PyResult<()> {
+    py.allow_threads(|| onyx_grammar::validate_json_schema(schema))
+        .map_err(PyValueError::new_err)
 }
 
 #[pyfunction]
-fn validate_json_output(schema: &str, output: &str) -> PyResult<String> {
-    onyx_grammar::validate_json_output(schema, output).map_err(PyValueError::new_err)
+fn validate_json_output(py: Python<'_>, schema: &str, output: &str) -> PyResult<String> {
+    py.allow_threads(|| onyx_grammar::validate_json_output(schema, output))
+        .map_err(PyValueError::new_err)
 }
 
 /// Pre-compiled regex validator retained for legacy `onyx.__init__` / FFI benchmark compatibility.
@@ -268,6 +271,11 @@ mod tests {
         assert!(!validate_grammar("anything", "unknown").unwrap());
     }
 
+    fn with_python<T>(test: impl FnOnce(Python<'_>) -> T) -> T {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(test)
+    }
+
     #[test]
     fn test_repr_truncates_multibyte_utf8_safely() {
         let mut constraint =
@@ -277,9 +285,24 @@ mod tests {
             "GrammarConstraint(vocab_size=1, pattern=None)"
         );
         let long_pattern = "é🚀".repeat(30);
-        constraint.compile_regex(&long_pattern).unwrap();
+        with_python(|py| constraint.compile_regex(py, &long_pattern)).unwrap();
         let repr = constraint.__repr__();
         assert!(repr.starts_with("GrammarConstraint(vocab_size=1, type='regex', pattern='"));
         assert!(repr.ends_with("...')"));
+    }
+
+    #[test]
+    fn test_gil_released_methods_delegate() {
+        with_python(|py| {
+            validate_json_schema(py, r#"{"type":"integer"}"#).unwrap();
+            assert_eq!(validate_json_output(py, r#"{"type":"integer"}"#, " 7 ").unwrap(), "7");
+            let mut constraint =
+                GrammarConstraint::new(vec![b"1".to_vec(), b"x".to_vec()], 0).unwrap();
+            constraint.compile_json_schema(py, r#"{"type":"integer"}"#).unwrap();
+            let state = constraint.init_state().unwrap();
+            assert_eq!(constraint.get_valid_token_ids(py, state).unwrap(), vec![0]);
+            assert_eq!(constraint.scan_valid_tokens(py, state).unwrap().1, 1);
+            assert_eq!(constraint.blocked_token_mask(py, state).unwrap().to_vec(), vec![0, 1]);
+        });
     }
 }

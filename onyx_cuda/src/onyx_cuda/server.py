@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from decimal import Decimal
 from importlib.resources import files
 from time import time
-from typing import Annotated, Any, Callable, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
@@ -24,6 +24,9 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from onyx_cuda.config import (reject_removed_settings, resolve_model_selection,
                               DEFAULT_GAMMA, DEFAULT_CONTEXT_TOKENS, DEFAULT_OUTPUT_TOKENS,
                               resolve_service_limits)
+
+if TYPE_CHECKING:
+    from onyx_cuda._rust import CompiledGrammar
 
 MODEL_ID = "onyx-speculative"
 SERVICE_VERSION = "0.2.0"
@@ -316,7 +319,8 @@ def _request_prompt_token_ids(request: ChatCompletionRequest, engine, *, context
 
 
 def prepare_generation(request: ChatCompletionRequest, engine, *, gamma: int = GAMMA,
-                       prompt_token_ids: list[int] | None = None) -> dict[str, Any]:
+                       prompt_token_ids: list[int] | None = None,
+                       grammar: "CompiledGrammar | None" = None) -> dict[str, Any]:
     tokenizer = engine.target.tokenizer
     if prompt_token_ids is None:
         prompt_token_ids = _request_prompt_token_ids(request, engine)
@@ -343,6 +347,9 @@ def prepare_generation(request: ChatCompletionRequest, engine, *, gamma: int = G
         arguments["token_byte_vocabulary"] = _build_vocabulary(
             tokenizer, engine.target.model.config.vocab_size
         )
+    if grammar is not None:
+        # Compiled before the engine lock; generation installs it instead.
+        arguments["grammar"] = grammar
     return arguments
 
 
@@ -376,7 +383,22 @@ def _build_metrics(timings, request: ChatCompletionRequest, gamma: int) -> OnyxM
 def _validate_json_response(schema: dict[str, Any], output: str) -> str:
     from onyx_cuda import _rust
 
-    return _rust.validate_json_output(json.dumps(schema), output)
+    # The request's schema compiled before generation. Skipping its checks
+    # avoids rebuilding pattern DFAs, which matching the output does not use.
+    return _rust.validate_json_output(json.dumps(schema), output, schema_validated=True)
+
+
+def _compile_request_grammar(regex: str | None, json_schema: str | None) -> "CompiledGrammar":
+    """Compile and so validate a request's grammar once; generation installs it.
+
+    A DFA can take about a second to build. The native compiler releases the
+    GIL, so running this in a worker thread keeps the event loop responsive.
+    """
+    from onyx_cuda import _rust
+
+    if regex is not None:
+        return _rust.CompiledGrammar.regex(regex)
+    return _rust.CompiledGrammar.json_schema(json_schema)
 
 
 def _validate_schema_number_precision(value: Any) -> None:
@@ -507,14 +529,16 @@ def _stream_error_payload(error: BaseException) -> str:
 
 
 def _sse_events(request: ChatCompletionRequest, engine, *, gamma: int = GAMMA,
-                prompt_token_ids: list[int] | None = None):
+                prompt_token_ids: list[int] | None = None,
+                grammar: "CompiledGrammar | None" = None):
     completion_id = f"chatcmpl-{uuid4().hex[:12]}"
     created = int(time())
     model = request.model
     events = None
     try:
         yield _sse(_chunk_json(completion_id, created, model, role="assistant"))
-        arguments = prepare_generation(request, engine, gamma=gamma, prompt_token_ids=prompt_token_ids)
+        arguments = prepare_generation(request, engine, gamma=gamma, prompt_token_ids=prompt_token_ids,
+                                       grammar=grammar)
         events = _completion_event_iter(arguments, engine.target.tokenizer, request.stop)
         finish_reason = None
         final = None
@@ -550,7 +574,8 @@ def _sse_events(request: ChatCompletionRequest, engine, *, gamma: int = GAMMA,
 
 
 async def _stream_chat_completion(app: FastAPI, request: ChatCompletionRequest, engine,
-                                  prompt_token_ids: list[int] | None = None, *, gamma: int):
+                                  prompt_token_ids: list[int] | None = None, *, gamma: int,
+                                  grammar: "CompiledGrammar | None" = None):
     lock = app.state.engine_locks[request.model]
     await lock.acquire()
     cancelled = threading.Event()
@@ -566,7 +591,8 @@ async def _stream_chat_completion(app: FastAPI, request: ChatCompletionRequest, 
         return False
 
     def worker() -> None:
-        stream = _sse_events(request, engine, gamma=gamma, prompt_token_ids=prompt_token_ids)
+        stream = _sse_events(request, engine, gamma=gamma, prompt_token_ids=prompt_token_ids,
+                             grammar=grammar)
         try:
             for chunk in stream:
                 if not put(chunk):
@@ -799,24 +825,25 @@ def create_app(
         gamma = _request_gamma(request, app.state.speculative_gamma)
         prompt_token_ids = _request_prompt_token_ids(request, engine, context_limit=limits.context_tokens,
                                                      fit_budget=budget_omitted)
-        if request.regex is not None:
-            from onyx_cuda import _rust
-
-            _rust.GrammarConstraint([b"x"]).compile_regex(request.regex)
-        if request.effective_json_schema is not None:
-            body = json.loads(await http_request.body(), parse_float=Decimal)
-            raw_schema = (
-                body["response_format"]["json_schema"]["schema"]
-                if isinstance(request.response_format, SchemaResponseFormat)
-                else body["json_schema"]
-            )
-            _validate_schema_number_precision(raw_schema)
-            from onyx_cuda import _rust
-
-            _rust.validate_json_schema(json.dumps(request.effective_json_schema))
+        grammar = None
+        if request.regex is not None or request.effective_json_schema is not None:
+            json_schema = None
+            if request.effective_json_schema is not None:
+                body = json.loads(await http_request.body(), parse_float=Decimal)
+                raw_schema = (
+                    body["response_format"]["json_schema"]["schema"]
+                    if isinstance(request.response_format, SchemaResponseFormat)
+                    else body["json_schema"]
+                )
+                _validate_schema_number_precision(raw_schema)
+                json_schema = json.dumps(request.effective_json_schema)
+            # An invalid grammar fails here with 400, before the lock and any SSE.
+            # Not the inference executor: rejection must not wait for generation.
+            grammar = await asyncio.to_thread(_compile_request_grammar, request.regex, json_schema)
         if request.stream:
             return StreamingResponse(
-                _stream_chat_completion(app, request, engine, prompt_token_ids, gamma=gamma),
+                _stream_chat_completion(app, request, engine, prompt_token_ids, gamma=gamma,
+                                        grammar=grammar),
                 media_type="text/event-stream",
                 headers={
                     "Cache-Control": "no-cache",
@@ -827,7 +854,8 @@ def create_app(
 
         async with app.state.engine_locks[request.model]:
             tokenizer = engine.target.tokenizer
-            arguments = prepare_generation(request, engine, gamma=gamma, prompt_token_ids=prompt_token_ids)
+            arguments = prepare_generation(request, engine, gamma=gamma, prompt_token_ids=prompt_token_ids,
+                                           grammar=grammar)
             prompt_tokens = len(arguments["prompt_token_ids"])
             completion_tokens = 0
             choices = []
@@ -837,7 +865,8 @@ def create_app(
             for index in range(request.n):
                 if request.seed is not None:
                     arguments["seed"] = _choice_seed(request.seed, index)
-                # Greedy choices are identical, so generate the first and repeat it.
+                # Greedy choices are identical, so generate, decode and validate
+                # the first and repeat it.
                 if result is None or request.temperature > 0:
                     if request.stop:
                         result = await _off_event_loop(
@@ -846,20 +875,20 @@ def create_app(
                         )
                     else:
                         result = await _generate_off_event_loop(arguments, app.state.inference_executor)
+                    output = tokenizer.decode(result.token_ids, skip_special_tokens=True)
+                    truncated = truncate_at_stop(output, request.stop)
+                    finish_reason = (
+                        "stop"
+                        if result.finish_reason == "eos" or truncated != output
+                        else result.finish_reason
+                    )
+                    output = truncated
+                    if request.effective_json_schema is not None and result.finish_reason != "length":
+                        compact_output = _validate_json_response(request.effective_json_schema, output)
+                        if request.compact_json:
+                            output = compact_output
                 completion_tokens += len(result.token_ids)
                 last_timings = result.timings
-                output = tokenizer.decode(result.token_ids, skip_special_tokens=True)
-                truncated = truncate_at_stop(output, request.stop)
-                finish_reason = (
-                    "stop"
-                    if result.finish_reason == "eos" or truncated != output
-                    else result.finish_reason
-                )
-                output = truncated
-                if request.effective_json_schema is not None and result.finish_reason != "length":
-                    compact_output = _validate_json_response(request.effective_json_schema, output)
-                    if request.compact_json:
-                        output = compact_output
                 choices.append(
                     ChatCompletionChoice(
                         index=index,

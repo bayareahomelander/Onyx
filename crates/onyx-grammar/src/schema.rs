@@ -4,6 +4,7 @@
 //! the structural information needed for constraint enforcement.
 
 use serde_json::{Map, Value};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -74,6 +75,40 @@ pub fn prepare_schema(schema: &Value) -> Result<Value, ConstraintError> {
     let schema = resolve_schema(schema)?;
     validate_schema(&schema, "$")?;
     Ok(schema)
+}
+
+/// `prepare_schema`, keeping each string pattern it compiles in `patterns`
+/// for the blueprint to share instead of compiling it again.
+pub fn prepare_schema_compiling(
+    schema: &Value,
+    patterns: &mut StringPatterns,
+) -> Result<Value, ConstraintError> {
+    let schema = resolve_schema(schema)?;
+    validate_node(&schema, "$", &mut Some(patterns))?;
+    Ok(schema)
+}
+
+/// The compiled string patterns of one schema, by normalized pattern and
+/// length limits: each distinct pattern is compiled once, however often
+/// references repeat it.
+#[derive(Default)]
+pub struct StringPatterns(HashMap<(String, Option<usize>, Option<usize>), Arc<StringPattern>>);
+
+impl StringPatterns {
+    fn compile(
+        &mut self,
+        normalized: String,
+        min_length: Option<usize>,
+        max_length: Option<usize>,
+    ) -> Result<Arc<StringPattern>, String> {
+        match self.0.entry((normalized, min_length, max_length)) {
+            Entry::Occupied(entry) => Ok(Arc::clone(entry.get())),
+            Entry::Vacant(entry) => {
+                let pattern = StringPattern::compile(&entry.key().0, min_length, max_length)?;
+                Ok(Arc::clone(entry.insert(Arc::new(pattern))))
+            }
+        }
+    }
 }
 
 struct Resolver<'a> {
@@ -469,6 +504,16 @@ pub fn schema_pattern(pattern: &str) -> Result<String, ConstraintError> {
 
 /// Fail closed: accepting a schema must never silently discard a validation keyword.
 pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError> {
+    validate_node(schema, path, &mut None)
+}
+
+/// With `patterns`, each string pattern is compiled whole and kept; without,
+/// only its satisfiability is checked.
+fn validate_node(
+    schema: &Value,
+    path: &str,
+    patterns: &mut Option<&mut StringPatterns>,
+) -> Result<(), ConstraintError> {
     let object = schema
         .as_object()
         .ok_or_else(|| invalid(path, "expected a schema object"))?;
@@ -509,7 +554,7 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
             .filter(|branches| !branches.is_empty())
             .ok_or_else(|| invalid(path, format!("{keyword} must be a nonempty array")))?;
         for (index, branch) in branches.iter().enumerate() {
-            validate_schema(branch, &format!("{path}.{keyword}[{index}]"))?;
+            validate_node(branch, &format!("{path}.{keyword}[{index}]"), patterns)?;
         }
         if readings(schema) > MAX_READINGS {
             return Err(invalid(
@@ -572,7 +617,7 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
             .as_object()
             .ok_or_else(|| invalid(path, "properties must be an object"))?;
         for (name, child) in props {
-            validate_schema(child, &format!("{path}.properties[{name:?}]"))?;
+            validate_node(child, &format!("{path}.properties[{name:?}]"), patterns)?;
         }
     }
     if let Some(required) = schema.get("required") {
@@ -602,7 +647,7 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
         ));
     }
     if let Some(items) = schema.get("items") {
-        validate_schema(items, &format!("{path}.items"))?;
+        validate_node(items, &format!("{path}.items"), patterns)?;
     }
     for (min_key, max_key) in [("minLength", "maxLength"), ("minItems", "maxItems")] {
         for key in [min_key, max_key] {
@@ -645,12 +690,16 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
             .ok_or_else(|| invalid(path, "pattern must be a string"))?;
         let normalized = schema_pattern(pattern).map_err(|e| invalid(path, e))?;
         let length = |key| schema.get(key).and_then(Value::as_u64).map(|n| n as usize);
-        crate::regex_engine::check_pattern_satisfiable(
-            &normalized,
-            length("minLength"),
-            length("maxLength"),
-        )
-            .map_err(|e| invalid(path, e))?;
+        let (min_length, max_length) = (length("minLength"), length("maxLength"));
+        match patterns {
+            Some(patterns) => patterns.compile(normalized, min_length, max_length).map(drop),
+            None => crate::regex_engine::check_pattern_satisfiable(
+                &normalized,
+                min_length,
+                max_length,
+            ),
+        }
+        .map_err(|e| invalid(path, e))?;
     }
     if let Some(values) = schema.get("enum") {
         let values = values
@@ -1117,13 +1166,13 @@ pub struct PropertyBlueprint {
 
 impl PropertyBlueprint {
     /// create the blueprint of a union, with its enum branches as one
-    fn from_alternatives(value: &Value) -> Self {
+    fn from_alternatives(value: &Value, patterns: &mut StringPatterns) -> Self {
         let (enums, typed): (Vec<&Value>, Vec<&Value>) = alternatives(value)
             .into_iter()
             .partition(|branch| branch.get("enum").is_some());
         let mut any_of: Vec<Arc<PropertyBlueprint>> = typed
             .into_iter()
-            .map(|branch| Arc::new(PropertyBlueprint::from_value("_branch", branch)))
+            .map(|branch| Arc::new(PropertyBlueprint::with_patterns("_branch", branch, patterns)))
             .collect();
         if !enums.is_empty() {
             any_of.push(Arc::new(PropertyBlueprint {
@@ -1137,10 +1186,15 @@ impl PropertyBlueprint {
         }
     }
 
-    /// create a property blueprint from a JSON schema value
-    pub fn from_value(_name: &str, value: &Value) -> Self {
+    /// create a property blueprint from a validated JSON schema value
+    pub fn from_value(name: &str, value: &Value) -> Self {
+        Self::with_patterns(name, value, &mut StringPatterns::default())
+    }
+
+    /// `from_value`, sharing the patterns compiled while validating the schema
+    pub fn with_patterns(_name: &str, value: &Value, patterns: &mut StringPatterns) -> Self {
         if union(value).is_some() {
-            return Self::from_alternatives(value);
+            return Self::from_alternatives(value, patterns);
         }
         let schema_types = SchemaType::types_from_value(value);
 
@@ -1151,7 +1205,7 @@ impl PropertyBlueprint {
                 for (prop_name, prop_value) in props {
                     properties.insert(
                         prop_name.clone(),
-                        PropertyBlueprint::from_value(prop_name, prop_value),
+                        PropertyBlueprint::with_patterns(prop_name, prop_value, patterns),
                     );
                 }
             }
@@ -1173,9 +1227,9 @@ impl PropertyBlueprint {
 
         // parse items for arrays
         let items = if schema_types.contains(&SchemaType::Array) {
-            value
-                .get("items")
-                .map(|item_schema| Arc::new(PropertyBlueprint::from_value("_item", item_schema)))
+            value.get("items").map(|item_schema| {
+                Arc::new(PropertyBlueprint::with_patterns("_item", item_schema, patterns))
+            })
         } else {
             None
         };
@@ -1194,10 +1248,12 @@ impl PropertyBlueprint {
             .map(|n| n as usize);
 
         // Share compilation and completion distances across candidate tokens,
-        // parser clones and repeated array items.
+        // parser clones, repeated array items and repeated references.
         let pattern = value.get("pattern").and_then(Value::as_str).map(|pattern| {
             let normalized = schema_pattern(pattern).expect("validated pattern");
-            Arc::new(StringPattern::new(&normalized, min_length, max_length))
+            patterns
+                .compile(normalized, min_length, max_length)
+                .expect("validated pattern")
         });
 
         // parse array length constraints

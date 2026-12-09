@@ -310,12 +310,13 @@ def test_non_streaming_text_stop_ends_inference(runtime, monkeypatch, mode, n):
                                      "total_tokens": 4 + 2 * n}
             # Per generated choice, the decoder reaches the stop and the handler
             # then decodes the result. Equal snapshots mean no forward ran after the
-            # stop. Greedy choices are identical, so one generation serves them all.
+            # stop. Greedy choices are identical, so one generation and one decode
+            # serve them all.
             if mode == "sampled":
                 assert len(forwards_at_stop) == 2 * n
                 assert forwards_at_stop[0::2] == forwards_at_stop[1::2]
             else:
-                assert len(forwards_at_stop) == 1 + n
+                assert len(forwards_at_stop) == 2
                 assert all(snapshot == forwards_at_stop[0] for snapshot in forwards_at_stop)
             assert runtime.forwards == forwards_at_stop[-1]
             assert not app.state.engine_locks[MODEL_ID].locked()

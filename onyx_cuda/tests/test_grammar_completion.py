@@ -213,3 +213,40 @@ def test_eos_rounding_ties_replay_to_the_target_only_result(run, constraint, dra
     assert oracle.token_ids == [*ids("427"), EOS]
     # The guard must see EOS as eligible, or the tie would silently end output early.
     assert result.timings.verification_replays > 0
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("constraint", OPEN_ENDED)
+def test_precompiled_grammar_is_installed_not_compiled_or_validated_again(
+    run, monkeypatch, mode, constraint
+):
+    # The server compiles each request's grammar once, before the engine lock.
+    [(kind, source)] = constraint.items()
+    grammar = getattr(_rust.CompiledGrammar, kind)(source)
+
+    def recompiled(*_args, **_kwargs):
+        pytest.fail("a precompiled grammar was compiled or validated again")
+
+    for name in ("compile_regex", "compile_json_schema"):
+        monkeypatch.setattr(TrackedConstraint, name, recompiled, raising=False)
+    monkeypatch.setattr(_rust, "validate_json_schema", recompiled)
+    output_checks = []
+    native_validate_output = _rust.validate_json_output
+
+    def validate_output(schema, output, **options):
+        output_checks.append(options)
+        return native_validate_output(schema, output, **options)
+
+    monkeypatch.setattr(_rust, "validate_json_output", validate_output)
+    result = run(mode, "427", grammar=grammar, **constraint)
+    assert (result.token_ids, result.finish_reason) == ([*ids("427"), EOS], "eos")
+    # Output validation trusts the compiled schema instead of rebuilding its DFAs.
+    assert output_checks == ([{"schema_validated": True}] if kind == "json_schema" else [])
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_precompiled_grammar_must_match_the_requested_grammar(run, mode):
+    grammar = _rust.CompiledGrammar.regex("[0-9]{2}")
+    for constraint in OPEN_ENDED:
+        with pytest.raises(ValueError, match="grammar must be compiled from the requested"):
+            run(mode, "427", grammar=grammar, **constraint)

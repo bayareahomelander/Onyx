@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use crate::constraint::{ConstraintEngine, ConstraintError, ScanKey};
 use crate::schema::{
-    prepare_schema, IntegerRange, PropertyBlueprint, SchemaBlueprint, SchemaType,
+    prepare_schema_compiling, IntegerRange, PropertyBlueprint, SchemaBlueprint, SchemaType,
+    StringPatterns,
 };
 use crate::regex_engine::StringPattern;
 
@@ -641,26 +642,52 @@ pub struct JsonEngine {
     dead: bool,
 }
 
-impl JsonEngine {
-    /// create a new JsonEngine with the given vocabulary and schema
-    pub fn new(vocabulary: Vec<Vec<u8>>, schema_str: &str) -> Result<Self, ConstraintError> {
+/// A JSON schema resolved, validated and compiled without a vocabulary.
+/// Compiling is the expensive step; every engine built from it shares the result.
+#[derive(Clone)]
+pub struct CompiledJsonSchema {
+    root_value_blueprint: Arc<PropertyBlueprint>,
+    schema: Arc<Value>,
+}
+
+impl CompiledJsonSchema {
+    pub fn new(schema_str: &str) -> Result<Self, ConstraintError> {
         let schema: Value = serde_json::from_str(schema_str).map_err(|e| {
             ConstraintError::CompilationError(format!("Invalid JSON schema: {}", e))
         })?;
-        let schema = prepare_schema(&schema)?;
-        let root_value_blueprint = Arc::new(PropertyBlueprint::from_value("_root", &schema));
-
-        let vocab_size = vocabulary.len();
-
-        Ok(JsonEngine {
-            vocab: Arc::new(vocabulary),
-            vocab_size,
+        // Validation compiles each pattern once; the blueprint reuses it.
+        let mut patterns = StringPatterns::default();
+        let schema = prepare_schema_compiling(&schema, &mut patterns)?;
+        let root_value_blueprint =
+            Arc::new(PropertyBlueprint::with_patterns("_root", &schema, &mut patterns));
+        Ok(Self {
             root_value_blueprint,
             schema: Arc::new(schema),
+        })
+    }
+}
+
+impl JsonEngine {
+    /// create a new JsonEngine with the given vocabulary and schema
+    pub fn new(vocabulary: Vec<Vec<u8>>, schema_str: &str) -> Result<Self, ConstraintError> {
+        Ok(Self::from_compiled(
+            Arc::new(vocabulary),
+            &CompiledJsonSchema::new(schema_str)?,
+        ))
+    }
+
+    /// An engine at the document start; shares the compiled schema and vocabulary.
+    pub fn from_compiled(vocab: Arc<Vec<Vec<u8>>>, compiled: &CompiledJsonSchema) -> Self {
+        let vocab_size = vocab.len();
+        JsonEngine {
+            vocab,
+            vocab_size,
+            root_value_blueprint: Arc::clone(&compiled.root_value_blueprint),
+            schema: Arc::clone(&compiled.schema),
             output: Vec::new(),
             readings: vec![vec![Scope::Root]],
             dead: false,
-        })
+        }
     }
 
     #[inline]

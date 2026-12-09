@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import onyx_cuda.server as server
+from onyx_cuda import _rust
 from onyx_cuda.server import (
     MODEL_ID,
     ChatCompletionRequest,
@@ -222,6 +223,45 @@ def test_greedy_choices_are_generated_once_and_repeated(monkeypatch):
     assert {choice["message"]["content"] for choice in body["choices"]} == {"same"}
     assert {choice["finish_reason"] for choice in body["choices"]} == {"length"}
     # Usage still counts each returned choice.
+    assert body["usage"]["completion_tokens"] == 6
+
+
+def test_greedy_json_choices_are_decoded_and_validated_once(monkeypatch):
+    decoded = []
+
+    class CountingTokenizer(FakeTokenizer):
+        def decode(self, token_ids, skip_special_tokens=False):
+            decoded.append(list(token_ids))
+            return super().decode(token_ids, skip_special_tokens)
+
+    text = ' { "content": "Ready" } '
+    calls = _fake_generation(monkeypatch, [_result([31, 32], "stop")])
+    monkeypatch.setattr(server, "_build_vocabulary", lambda *_args: object())
+    validated = []
+    validate_json_response = server._validate_json_response
+
+    def counting_validate(schema, output):
+        validated.append(output)
+        return validate_json_response(schema, output)
+
+    monkeypatch.setattr(server, "_validate_json_response", counting_validate)
+    schema = {"type": "object", "properties": {"content": {"type": "string"}}, "required": ["content"]}
+    with TestClient(create_app(engine=_engine(CountingTokenizer({(31, 32): text})))) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "Hi"}], "json_schema": schema,
+                  "compact_json": True, "n": 3},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(calls) == 1
+    assert decoded == [[31, 32]]
+    assert validated == [text]
+    assert [choice["index"] for choice in body["choices"]] == [0, 1, 2]
+    assert {(choice["message"]["content"], choice["finish_reason"]) for choice in body["choices"]} == {
+        ('{"content":"Ready"}', "stop")
+    }
     assert body["usage"]["completion_tokens"] == 6
 
 
@@ -499,6 +539,64 @@ def test_exponential_pattern_is_rejected_instead_of_exhausting_memory(monkeypatc
     assert response.status_code == 400
     assert "size limit" in response.json()["detail"]
     assert calls == []
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "constraint",
+    [
+        {"regex": "CUDA Ready"},
+        {
+            "json_schema": {
+                "type": "object",
+                "properties": {"home": {"$ref": "#/$defs/Zip"}, "work": {"$ref": "#/$defs/Zip"}},
+                "required": ["home"],
+                "$defs": {"Zip": {"type": "string", "pattern": "^[0-9]{5}$"}},
+            }
+        },
+    ],
+)
+def test_request_grammar_compiles_once_and_generation_receives_it(monkeypatch, stream, constraint):
+    [(kind, value)] = constraint.items()
+    text = "CUDA Ready" if kind == "regex" else '{"home":"12345"}'
+    result = _result([31], "stop")
+    calls = _fake_generation(monkeypatch, [result])
+    stream_calls = _fake_stream(monkeypatch, [SimpleNamespace(text=text), SimpleNamespace(result=result)])
+    monkeypatch.setattr(server, "_build_vocabulary", lambda *_args: object())
+    native = _rust.CompiledGrammar
+    compiled = []
+
+    class CountingGrammar:
+        @staticmethod
+        def regex(pattern):
+            compiled.append(native.regex(pattern))
+            return compiled[-1]
+
+        @staticmethod
+        def json_schema(schema):
+            compiled.append(native.json_schema(schema))
+            return compiled[-1]
+
+    def validated_again(*_args, **_kwargs):
+        pytest.fail("compiling the grammar already validated the request")
+
+    monkeypatch.setattr(_rust, "CompiledGrammar", CountingGrammar)
+    monkeypatch.setattr(_rust, "GrammarConstraint", validated_again)
+    monkeypatch.setattr(_rust, "validate_json_schema", validated_again)
+    with TestClient(create_app(engine=_engine(FakeTokenizer({(31,): text})))) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "Hi"}], "stream": stream, **constraint},
+        )
+
+    assert response.status_code == 200
+    assert "error" not in response.text
+    [grammar] = compiled
+    assert (grammar.kind, grammar.source) == (kind, value if kind == "regex" else json.dumps(value))
+    # Generation installs this grammar rather than compiling the source again.
+    arguments = stream_calls[0]["arguments"] if stream else calls[0]
+    assert arguments["grammar"] is grammar
+    assert arguments[kind] == grammar.source
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -818,6 +916,49 @@ def test_overlapping_requests_serialize_engine_and_leave_routes_responsive(monke
             assert second.result(timeout=5).status_code == 200
 
     assert max_active == 1
+
+
+def test_grammar_compilation_leaves_the_event_loop_responsive(monkeypatch):
+    _fake_generation(monkeypatch, [_result([30], "stop")])
+    monkeypatch.setattr(server, "_build_vocabulary", lambda *_args: object())
+    started, release = threading.Event(), threading.Event()
+    compile_threads = []
+    compile_request_grammar = server._compile_request_grammar
+
+    def slow_compile(regex, json_schema):
+        # Stands in for a DFA that takes about a second to build.
+        compile_threads.append(threading.get_ident())
+        started.set()
+        assert release.wait(timeout=5)
+        return compile_request_grammar(regex, json_schema)
+
+    monkeypatch.setattr(server, "_compile_request_grammar", slow_compile)
+    payload = {"messages": [{"role": "user", "content": "Hi"}], "regex": "CUDA Ready"}
+
+    async def exercise():
+        app = create_app(engine=_engine(FakeTokenizer({(30,): "CUDA Ready"})))
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                completion = asyncio.create_task(client.post("/v1/chat/completions", json=payload))
+                try:
+                    assert await asyncio.to_thread(started.wait, 5)
+                    # Compiling on the event loop would hold this until it finished.
+                    root = await asyncio.wait_for(client.get("/"), 2)
+                    assert root.status_code == 200
+                    assert not completion.done()
+                finally:
+                    release.set()
+                response = await completion
+                assert response.status_code == 200
+                assert response.json()["choices"][0]["message"]["content"] == "CUDA Ready"
+        return threading.get_ident()
+
+    event_loop_thread = asyncio.run(exercise())
+    assert len(compile_threads) == 1
+    assert compile_threads[0] != event_loop_thread
 
 
 def test_cancelled_request_holds_lock_until_generation_stops(monkeypatch):
