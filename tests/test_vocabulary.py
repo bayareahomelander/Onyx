@@ -90,7 +90,7 @@ def real_byte_level_tokenizer():
 
 
 def test_real_byte_level_tokenizer_round_trips_text_bytes():
-    from transformers.models.gpt2.tokenization_gpt2 import bytes_to_unicode
+    from transformers.convert_slow_tokenizer import bytes_to_unicode
 
     tokenizer = real_byte_level_tokenizer()
     assert _BYTE_DECODER == {character: byte for byte, character in bytes_to_unicode().items()}

@@ -1,0 +1,105 @@
+name: Mac package tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "onyx/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "crates/onyx-grammar/**"
+      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/mac.yml"
+  pull_request:
+    paths:
+      - "onyx/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - "crates/onyx-grammar/**"
+      - "rust/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/mac.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The tests replace MLX with fakes, so they also run where MLX cannot install.
+  tests-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build and install package
+        run: |
+          rustup toolchain install 1.96.1 --profile minimal
+          python -m venv .venv
+          # mlx and mlx-lm publish only Apple Silicon wheels: install every other
+          # declared dependency, plus what the tests use from mlx-lm's own.
+          .venv/bin/python - > "$RUNNER_TEMP/requirements.txt" <<'EOF'
+          import tomllib
+          project = tomllib.load(open("pyproject.toml", "rb"))["project"]
+          extras = project["optional-dependencies"]
+          for requirement in project["dependencies"] + extras["server"] + extras["dev"]:
+              if not requirement.startswith("mlx"):
+                  print(requirement)
+          print("transformers")
+          print("jinja2")
+          EOF
+          .venv/bin/python -m pip install -r "$RUNNER_TEMP/requirements.txt"
+          # Editable, so the extension is built into onyx/, the copy pytest imports
+          # from the checkout. No pip check: onyx's own mlx requirement is unmet here.
+          .venv/bin/python -m pip install --no-deps -e .
+          .venv/bin/python -c "import onyx._rust"
+      - name: Test Python package
+        run: .venv/bin/python -m pytest tests -q --junitxml="$RUNNER_TEMP/pytest.xml"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-package-linux-test-results
+          path: ${{ runner.temp }}/pytest.xml
+
+  tests-macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build and install package
+        run: |
+          rustup toolchain install 1.96.1 --profile minimal
+          # A virtual environment keeps the runner's own tools, such as pipx, out of pip check.
+          python -m venv .venv
+          .venv/bin/python -m pip install -e ".[server,dev]"
+          .venv/bin/python -m pip check
+          .venv/bin/python -c "import onyx._rust"
+      - name: Test Python package
+        run: .venv/bin/python -m pytest tests -q --junitxml="$RUNNER_TEMP/pytest.xml"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-package-macos-test-results
+          path: ${{ runner.temp }}/pytest.xml

@@ -1,4 +1,4 @@
-name: Windows CUDA tests
+name: CUDA tests
 
 on:
   push:
@@ -24,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-tests-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -71,11 +71,42 @@ jobs:
           name: windows-test-results
           path: onyx_cuda/validation/pytest.xml
 
+  tests-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: onyx_cuda
+    env:
+      RUSTUP_TOOLCHAIN: "1.96.1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build and install package
+        run: |
+          rustup toolchain install 1.96.1 --profile minimal
+          # A virtual environment keeps the runner's own tools, such as pipx, out of pip check.
+          python -m venv .venv
+          .venv/bin/python -m pip install -c requirements-validation.txt torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          .venv/bin/python -m pip install -c requirements-validation.txt ".[dev]"
+          .venv/bin/python -m pip check
+      - name: Test Python package
+        run: .venv/bin/python -m pytest tests -m "not gpu" --strict-markers -q --junitxml=validation/pytest.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-test-results
+          path: onyx_cuda/validation/pytest.xml
+
   rust-linux:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
       RUSTUP_TOOLCHAIN: "1.96.1"
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v6

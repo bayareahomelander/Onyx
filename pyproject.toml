@@ -47,6 +47,7 @@ features = ["extension-module"]
 python-source = "."
 module-name = "onyx._rust"
 manifest-path = "rust/Cargo.toml"
+locked = true
 
 [tool.black]
 line-length = 100
