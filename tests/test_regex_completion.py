@@ -100,8 +100,8 @@ def run(engine, method, regex, gamma=4, **kwargs):
 
 
 def assert_grammar_complete(method, metrics):
-    # generate_adaptive and generate_baseline do not report a finish reason.
-    if method in ("generate", "stream_generate"):
+    # generate_baseline does not report a finish reason.
+    if method in SPECULATIVE:
         assert metrics["finish_reason"] == "grammar_complete"
 
 
@@ -162,8 +162,8 @@ def test_draft_dead_end_is_left_to_the_target(monkeypatch, method, draft_grammar
 
 
 def assert_finish(method, metrics, reason):
-    # generate_adaptive and generate_baseline do not report a finish reason.
-    if method in ("generate", "stream_generate"):
+    # generate_baseline does not report a finish reason.
+    if method in SPECULATIVE:
         assert metrics["finish_reason"] == reason
 
 
@@ -226,12 +226,24 @@ def test_root_number_is_not_cut_at_its_first_digit(monkeypatch, method, target, 
 
     text, metrics = run(engine, method, None, json_schema='{"type": "integer"}')
 
-    if method == "generate_adaptive" and reason == "length":
-        # generate_adaptive does not cap its last proposal at the budget.
-        assert set(text) == {"5"} and len(text) >= len(expected)
-    else:
-        assert text == expected
+    assert text == expected
     assert_finish(method, metrics, reason)
+
+
+@pytest.mark.parametrize("budget", [1, 2, 3, 5, 9])
+@pytest.mark.parametrize("schema", [None, '{"type": "integer"}'], ids=["free", "json"])
+def test_adaptive_proposals_stop_at_the_token_budget(monkeypatch, budget, schema):
+    # Every proposal is accepted, so an uncapped gamma-8 draft overshoots.
+    engine = make_engine(monkeypatch, "generate_adaptive", DIGITS, target=PREFER_DIGIT)
+    config = AdaptiveGammaConfig(min_gamma=8, max_gamma=8, initial_gamma=8)
+
+    text, metrics = engine.generate_adaptive(
+        "prompt", max_tokens=budget, controller_config=config, json_schema=schema
+    )
+
+    assert text == "5" * budget
+    assert metrics["generated_tokens"] == budget
+    assert metrics["finish_reason"] == "length"
 
 
 @pytest.mark.parametrize("method", SPECULATIVE + ["generate_baseline"])

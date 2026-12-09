@@ -12,6 +12,7 @@ import time
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from mlx_lm import load
 from mlx_lm.models.cache import KVCache, make_prompt_cache
 
@@ -19,6 +20,11 @@ from onyx.cache import PagedKVCache, make_paged_cache
 
 import onyx
 from onyx.output import finish_reason, TokenTextStream
+from onyx.vocabulary import token_byte_vocabulary
+
+# The smallest normal float32: a smaller positive temperature could round to
+# zero, or flush to zero on the GPU, when it divides float32 logits.
+_MIN_TEMPERATURE = float(np.finfo(np.float32).tiny)
 
 # The committed grammar state is not a match, yet no vocabulary token extends
 # it (regex `ab` when "b" only occurs merged into "bc"). Generation cannot
@@ -206,7 +212,8 @@ class SpeculativeEngine:
         print(f"  Cache mode: {self.cache_mode}" + 
               (f" (block_size={self.block_size})" if self.cache_mode == "paged" else ""))
         
-        self._build_vocab_bytes()
+        # Grammar tokens must exist in both models' logits.
+        self._build_vocab_bytes(min(draft_vocab, target_vocab))
         
         if self.compile_active:
             print("  JIT optimization: compiled sampling helpers active")
@@ -249,18 +256,9 @@ class SpeculativeEngine:
             "compile_reason": self.compile_reason,
         }
     
-    def _build_vocab_bytes(self) -> None:
-        """build the vocabulary byte representation for grammar constraints"""
-        vocab_size = self.tokenizer.vocab_size
-        self.vocab_bytes = []
-        
-        for token_id in range(vocab_size):
-            try:
-                token_str = self.tokenizer.decode([token_id])
-                token_bytes = token_str.encode('utf-8')
-                self.vocab_bytes.append(token_bytes)
-            except Exception:
-                self.vocab_bytes.append(b"")
+    def _build_vocab_bytes(self, logits_vocab_size: Optional[int] = None) -> None:
+        """Map each logits position to the raw bytes its token adds to the output."""
+        self.vocab_bytes = token_byte_vocabulary(self.tokenizer, logits_vocab_size)
     
     def _reset_caches(self) -> None:
         """reset KV caches for both models"""
@@ -314,7 +312,11 @@ class SpeculativeEngine:
                 return self._compiled_sample_greedy(logits)
             return _greedy_argmax(logits)
 
-        scaled_logits = logits / temperature
+        # Scale each logit's distance from the largest, which is never positive,
+        # so no positive temperature overflows float32 logits to infinity: tied
+        # infinite logits would lose their order, and softmax would make NaN.
+        distances = logits - mx.max(logits, axis=-1, keepdims=True)
+        scaled_logits = distances / max(temperature, _MIN_TEMPERATURE)
         if top_p >= 1.0:
             return mx.random.categorical(scaled_logits)
 

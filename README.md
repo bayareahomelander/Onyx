@@ -68,12 +68,34 @@ The default Mac model pair remains the 4-bit 0.5B draft / 1.5B target. Selecting
 `onyx-speculative-8b` loads the 8B target lazily. Both API modes still use gamma 4.
 These API changes do **not** alter the independent CUDA service contract.
 
-`stop` cannot be combined with `regex` or `json_schema` and returns HTTP 422,
-as on CUDA: the constraint decides when output is complete. Once the output
+`stop` takes a list of non-empty strings. It cannot be combined with `regex`
+or `json_schema` and returns HTTP 422, as on CUDA: the constraint decides when
+output is complete. Once the output
 matches but could still grow, such as `[0-9]+` after one digit, the model may
 end it with EOS (finish reason `stop`). A match that cannot grow ends it with
 finish reason `grammar_complete`. Set
 `ONYX_API_DOCS=0` before startup to turn off the interactive API docs at `/docs`.
+
+Completed `json_schema` output (any finish reason but `length`) is validated
+against the schema before it is returned. A failed check, like any unexpected
+error, returns HTTP 500 `Internal server error` (streamed: a `server_error`
+event), with details only in the server log. A request the engine cannot
+satisfy, such as an invalid pattern, returns HTTP 400 with the reason
+(streamed: `invalid_request`).
+
+Requests outside these bounds return HTTP 422. Each bound is set at startup by
+its environment variable:
+
+| Bound | Variable | Default |
+| --- | --- | ---: |
+| `max_tokens` | `ONYX_MAX_OUTPUT_TOKENS` | 4096 |
+| Messages | `ONYX_MAX_MESSAGES` | 128 |
+| Message content characters, in total | `ONYX_MAX_PROMPT_CHARS` | 32768 |
+| `stop` strings | `ONYX_MAX_STOP_SEQUENCES` | 4 |
+
+At most `ONYX_MAX_ACTIVE_REQUESTS` (default 8) chat completions may be
+generating or waiting for a model at once; more return HTTP 429 with
+`Retry-After: 1`.
 
 For Mac development tests, install `python -m pip install -e ".[server,dev]"`
 and run `python -m pytest tests`. The HTTP contract tests use fake engines;

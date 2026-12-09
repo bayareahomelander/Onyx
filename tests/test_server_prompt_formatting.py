@@ -211,3 +211,62 @@ def test_chat_completion_passes_stop_sequences_and_truncates_output(server_with_
 
     assert engine.generate_kwargs["stop_tokens"] == [[10, 11]]
     assert response.choices[0].message.content == "answer"
+
+
+def test_format_messages_for_engine_turns_off_thinking(server_with_fake_deps):
+    server = server_with_fake_deps
+
+    class ThinkingTokenizer:
+        def __init__(self):
+            self.options = []
+
+        def apply_chat_template(self, messages, tokenize, add_generation_prompt, **options):
+            self.options.append(options)
+            return "templated prompt"
+
+    tokenizer = ThinkingTokenizer()
+
+    assert server.format_messages_for_engine(make_messages(server), tokenizer) == "templated prompt"
+    assert tokenizer.options == [{"enable_thinking": False}]
+
+
+# The thinking switch of Qwen3's chat template, around a minimal ChatML template.
+QWEN3_STYLE_TEMPLATE = (
+    "{% for message in messages %}"
+    "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}<|im_start|>assistant\n"
+    "{% if enable_thinking is defined and enable_thinking is false %}"
+    "<think>\n\n</think>\n\n"
+    "{% endif %}{% endif %}"
+)
+
+
+def test_real_chat_template_receives_the_thinking_switch(server_with_fake_deps):
+    transformers = pytest.importorskip("transformers")
+    from tokenizers import Tokenizer, models
+
+    tokenizer = transformers.PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+    )
+    tokenizer.chat_template = QWEN3_STYLE_TEMPLATE
+
+    prompt = server_with_fake_deps.format_messages_for_engine(
+        make_messages(server_with_fake_deps), tokenizer
+    )
+
+    assert prompt.startswith("<|im_start|>system\nS<|im_end|>\n")
+    assert prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+
+
+def test_resolve_stop_tokens_encodes_without_bos(server_with_fake_deps):
+    server = server_with_fake_deps
+
+    class BosTokenizer:
+        eos_token_id = 2
+
+        def encode(self, text, add_special_tokens=True):
+            ids = {"END": [5, 6]}[text]
+            return [1, *ids] if add_special_tokens else ids
+
+    assert server.resolve_stop_tokens(["END"], BosTokenizer()) == [[2], [5, 6]]

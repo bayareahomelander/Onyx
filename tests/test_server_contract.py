@@ -21,17 +21,18 @@ def api(monkeypatch):
     closed = []
     metrics = dict(prompt_tokens=2, generated_tokens=3, finish_reason="length")
 
+    # A JSON document, so completed json_schema output passes validation.
     def stream_generate(**kwargs):
         calls.append(kwargs)
         try:
-            yield "abc", None
+            yield '"abc"', None
             yield "", dict(metrics)
         finally:
             closed.append(True)
 
     def generate(**kwargs):
         calls.append(kwargs)
-        return "abc", dict(metrics)
+        return '"abc"', dict(metrics)
 
     engine = SimpleNamespace(
         draft_model=object(), tokenizer=SimpleNamespace(
@@ -84,7 +85,7 @@ def test_stream_and_collected_contract_match(api, reason):
     events = chunks(streamed)
     assert collected["choices"][0]["finish_reason"] == reason
     assert events[-1]["choices"][0]["finish_reason"] == reason
-    assert "".join(e["choices"][0]["delta"].get("content") or "" for e in events) == "abc"
+    assert "".join(e["choices"][0]["delta"].get("content") or "" for e in events) == '"abc"'
     assert calls[0] == calls[1]
     assert calls[0]["json_schema"] == "{}"
     assert calls[0]["stop_tokens"] == [[9]]
@@ -309,3 +310,148 @@ def test_abandoned_stream_closes_generation_before_releasing_engine(api, abandon
         assert not lock.locked()
 
     asyncio.run(scenario())
+
+
+def message(content="Hi"):
+    return {"role": "user", "content": content}
+
+
+@pytest.mark.parametrize("options", [
+    {"stop": []}, {"regex": "x", "stop": []}, {"json_schema": {}, "stop": []},
+    {"stop": ["a", "b", "c", "d", "e"]}, {"max_tokens": 4097},
+    {"messages": [message()] * 129},
+    {"messages": [message("x" * 32769)]},
+    {"messages": [message("x" * 16384), message("x" * 16385)]},
+], ids=["empty-stop", "empty-stop-regex", "empty-stop-json", "five-stops", "max-tokens",
+        "messages", "characters", "characters-in-total"])
+def test_request_bounds_fail_before_generation(api, options):
+    _, client, _, calls, _, _ = api
+    response = client.post("/v1/chat/completions", json=payload(**options))
+    assert response.status_code == 422
+    assert not calls
+
+
+def test_requests_at_the_bounds_are_served(api):
+    _, client, _, calls, _, _ = api
+    options = payload(messages=[message("x" * 256)] * 128, max_tokens=4096,
+                      stop=["a", "b", "c", "d"])
+    assert client.post("/v1/chat/completions", json=options).status_code == 200
+    assert calls[-1]["max_tokens"] == 4096
+    assert client.post("/v1/chat/completions", json=payload(regex="x", stop=None)).status_code == 200
+
+
+def test_bounds_follow_the_environment(api, monkeypatch):
+    server, _, engine, calls, _, _ = api
+    for variable, value in [("ONYX_MAX_OUTPUT_TOKENS", "8"), ("ONYX_MAX_MESSAGES", "2"),
+                            ("ONYX_MAX_PROMPT_CHARS", "5"), ("ONYX_MAX_STOP_SEQUENCES", "1")]:
+        monkeypatch.setenv(variable, value)
+    server = importlib.reload(server)
+    server._engines = {"onyx-speculative": engine}
+    client = TestClient(server.app)
+    # The default max_tokens never exceeds the configured limit.
+    assert client.post("/v1/chat/completions", json=payload()).status_code == 200
+    assert calls[-1]["max_tokens"] == 8
+    for options in [{"max_tokens": 9}, {"messages": [message()] * 3},
+                    {"messages": [message("x" * 6)]}, {"stop": ["a", "b"]}]:
+        assert client.post("/v1/chat/completions", json=payload(**options)).status_code == 422
+    assert client.post("/v1/chat/completions", json=payload(
+        max_tokens=8, messages=[message("xx"), message("yyy")], stop=["a"])).status_code == 200
+    client.close()
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "", "eight", "８"])
+def test_invalid_limit_settings_fail_at_startup(api, monkeypatch, value):
+    server = api[0]
+    monkeypatch.setenv("ONYX_MAX_ACTIVE_REQUESTS", value)
+    with pytest.raises(ValueError, match="ONYX_MAX_ACTIVE_REQUESTS must be a positive integer"):
+        server.resolve_service_limits()
+
+
+def test_requests_beyond_capacity_are_rejected_until_one_finishes(api, monkeypatch):
+    server, _, engine, _, _, metrics = api
+    monkeypatch.setenv("ONYX_MAX_ACTIVE_REQUESTS", "1")
+    server = importlib.reload(server)
+    server._engines = {"onyx-speculative": engine}
+    started, release, streamed = threading.Event(), threading.Event(), []
+
+    def stream_generate(**kwargs):
+        started.set()
+        release.wait(5)
+        yield "x", None
+        yield "", dict(metrics)
+
+    engine.stream_generate = stream_generate
+    with serving(server) as client:
+        # A stream holds its capacity until it has finished.
+        stream = threading.Thread(target=lambda: streamed.append(
+            client.post("/v1/chat/completions", json=payload(stream=True))))
+        stream.start()
+        assert started.wait(5)
+        rejected = client.post("/v1/chat/completions", json=payload())
+        assert client.get("/v1/models").status_code == 200
+        release.set()
+        stream.join(5)
+        served = client.post("/v1/chat/completions", json=payload())
+    assert rejected.status_code == 429
+    assert rejected.headers["retry-after"] == "1"
+    assert streamed[0].status_code == 200 and chunks(streamed[0])[-1]["choices"][0]["finish_reason"]
+    assert served.status_code == 200
+
+
+def serve_output(engine, metrics, text):
+    def stream_generate(**kwargs):
+        yield text, None
+        yield "", dict(metrics)
+
+    engine.stream_generate = stream_generate
+    engine.generate = lambda **kwargs: (text, dict(metrics))
+
+
+OBJECT = {"type": "object", "properties": {"a": {"type": "integer"}}}
+
+
+@pytest.mark.parametrize("text, reason, valid", [
+    ('{"a": 1}', "grammar_complete", True),
+    ('{"a": 1}', "stop", True),
+    ('{"a": 1', "length", True),  # a spent budget may cut JSON short
+    ('{"a": 1', "stop", False),
+    ('{"a": "1"}', "grammar_complete", False),  # valid JSON, wrong type
+])
+def test_completed_json_output_is_validated(api, text, reason, valid):
+    pytest.importorskip("onyx._rust")
+    _, client, engine, _, _, metrics = api
+    metrics["finish_reason"] = reason
+    serve_output(engine, metrics, text)
+    options = payload(json_schema=OBJECT)
+
+    collected = client.post("/v1/chat/completions", json=options)
+    events = chunks(client.post("/v1/chat/completions", json={**options, "stream": True}))
+
+    if valid:
+        assert collected.json()["choices"][0]["message"]["content"] == text
+        assert events[-1]["choices"][0]["finish_reason"] == reason
+    else:
+        assert collected.status_code == 500
+        assert collected.json() == {"detail": "Internal server error"}
+        assert events[-1] == {"error": {"message": "Internal server error", "type": "server_error"}}
+        assert not any(event.get("choices", [{}])[0].get("finish_reason") for event in events)
+
+
+def test_unexpected_failures_do_not_leak_details(api):
+    _, client, engine, _, _, _ = api
+    secret = "model cache at /Users/someone/private"
+
+    def fail(**kwargs):
+        raise RuntimeError(secret)
+
+    def fail_streaming(**kwargs):
+        yield "partial", None
+        raise RuntimeError(secret)
+
+    engine.generate, engine.stream_generate = fail, fail_streaming
+    collected = client.post("/v1/chat/completions", json=payload())
+    streamed = client.post("/v1/chat/completions", json=payload(stream=True))
+    assert collected.status_code == 500
+    assert collected.json() == {"detail": "Internal server error"}
+    assert chunks(streamed)[-1] == {"error": {"message": "Internal server error", "type": "server_error"}}
+    assert secret not in collected.text + streamed.text

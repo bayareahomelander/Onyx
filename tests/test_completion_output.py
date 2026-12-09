@@ -115,6 +115,22 @@ def test_split_unicode_is_only_emitted_once_stable():
     assert stream.update([1, 2], final=True) == ""
 
 
+def test_literal_replacement_character_does_not_stall_the_stream():
+    # Token 2 decodes to a literal U+FFFD, as invalid UTF-8 from the model does.
+    pieces = {1: "a", 2: "�", 3: "b", 4: "��"}
+    tokenizer = SimpleNamespace(decode=lambda ids: "".join(pieces[i] for i in ids))
+    stream = TokenTextStream(tokenizer, [])
+    assert stream.update([1]) == "a"
+    # A trailing replacement could still be an incomplete character.
+    assert stream.update([1, 2]) == ""
+    # Once text follows it, it is output rather than holding back the rest.
+    assert stream.update([1, 2, 3]) == "�b"
+    assert stream.update([1, 2, 3, 4]) == ""
+    assert stream.update([1, 2, 3, 4, 3]) == "��b"
+    assert stream.update([1, 2, 3, 4, 3, 2], final=True) == "�"
+    assert stream.emitted == "a�b��b�"
+
+
 def test_finish_reason_requires_real_completion():
     assert finish_reason([1], [], True, 1) == "grammar_complete"
     assert finish_reason([1], [[1]], False, 1) == "stop"

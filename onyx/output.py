@@ -30,8 +30,11 @@ class TokenTextStream:
             if retain:
                 visible = tokens[:-retain]
         text = self.tokenizer.decode(visible) if visible else ""
-        if not final and "\ufffd" in text:
-            text = text[:text.index("\ufffd")]
+        if not final:
+            # Only a trailing replacement character can be an incomplete UTF-8
+            # character; an earlier one is literal output and must not stall
+            # the stream until generation ends.
+            text = text.rstrip("\ufffd")
         if not text.startswith(self.emitted):
             raise RuntimeError("Tokenizer changed already-streamed text")
         delta = text[len(self.emitted):]

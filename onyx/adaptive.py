@@ -13,6 +13,7 @@ import time
 import mlx.core as mx
 
 from onyx.adaptive_controller import AdaptiveGammaConfig, AdaptiveGammaController
+from onyx.output import finish_reason
 from onyx.speculative import (
     SpeculativeEngine, _GrammarConstraint, _NO_CONTINUATION,
     _grammar_choices, _grammar_eos_ids, _grammar_finished,
@@ -105,6 +106,7 @@ class AdaptiveSpeculativeEngine(SpeculativeEngine):
             )
             if _grammar_finished(grammar_constraint, grammar_state):
                 # Only the empty output matches, so there is nothing to generate.
+                metrics["finish_reason"] = "grammar_complete"
                 return "", metrics
 
         generated_tokens = []
@@ -166,7 +168,9 @@ class AdaptiveSpeculativeEngine(SpeculativeEngine):
                 draft_logits = self.draft_model(draft_input, cache=self.draft_cache)
                 mx.eval(draft_logits)
 
-                for _ in range(gamma):
+                # Verification keeps at most one token per proposal, so proposing no
+                # more than the remaining budget keeps the output within max_tokens.
+                for _ in range(min(gamma, max_tokens - len(generated_tokens))):
                     draft_last_logits = draft_logits[:, -1, :]
 
                     if grammar_constraint is not None and draft_grammar_aware:
@@ -325,6 +329,10 @@ class AdaptiveSpeculativeEngine(SpeculativeEngine):
                     break
 
         generation_end = time.perf_counter()
+        metrics["finish_reason"] = finish_reason(
+            generated_tokens, [[token] for token in stop_tokens if isinstance(token, int)],
+            grammar_complete, max_tokens,
+        )
         # The stop token that ended generation is not output, as in generate().
         output_tokens = generated_tokens
         if output_tokens and output_tokens[-1] in stop_tokens:

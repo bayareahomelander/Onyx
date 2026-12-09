@@ -1,16 +1,54 @@
 import asyncio
 import json
+import logging
 import time
 import uuid
 import os
+from dataclasses import dataclass
 from typing import List, Optional, Dict, Any, Generator, Literal, Annotated
 from contextlib import asynccontextmanager, closing
 
 import anyio
 from fastapi import FastAPI, HTTPException
 from fastapi.concurrency import iterate_in_threadpool, run_in_threadpool
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, ConfigDict, model_validator
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ServiceLimits:
+    """Request bounds; each environment variable below overrides one at startup."""
+    output_tokens: int = 4096  # ONYX_MAX_OUTPUT_TOKENS: largest max_tokens
+    messages: int = 128  # ONYX_MAX_MESSAGES
+    prompt_chars: int = 32768  # ONYX_MAX_PROMPT_CHARS: message content, all messages
+    stop_sequences: int = 4  # ONYX_MAX_STOP_SEQUENCES
+    active_requests: int = 8  # ONYX_MAX_ACTIVE_REQUESTS: generating or waiting
+
+
+_LIMIT_VARIABLES = {
+    "output_tokens": "ONYX_MAX_OUTPUT_TOKENS",
+    "messages": "ONYX_MAX_MESSAGES",
+    "prompt_chars": "ONYX_MAX_PROMPT_CHARS",
+    "stop_sequences": "ONYX_MAX_STOP_SEQUENCES",
+    "active_requests": "ONYX_MAX_ACTIVE_REQUESTS",
+}
+
+
+def resolve_service_limits() -> ServiceLimits:
+    values = {}
+    for field, variable in _LIMIT_VARIABLES.items():
+        raw = os.environ.get(variable)
+        if raw is not None:
+            if not raw.isascii() or not raw.isdecimal() or int(raw) < 1:
+                raise ValueError(f"{variable} must be a positive integer")
+            values[field] = int(raw)
+    return ServiceLimits(**values)
+
+
+LIMITS = resolve_service_limits()
+
 
 class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -26,12 +64,12 @@ class ChatCompletionRequest(BaseModel):
     )
     messages: List[ChatMessage] = Field(
         ...,
-        min_length=1,
+        min_length=1, max_length=LIMITS.messages,
         description="List of messages in the conversation"
     )
     max_tokens: int = Field(
-        default=256,
-        strict=True, gt=0,
+        default=min(256, LIMITS.output_tokens),
+        strict=True, gt=0, le=LIMITS.output_tokens,
         description="Maximum number of tokens to generate"
     )
     temperature: float = Field(
@@ -57,19 +95,26 @@ class ChatCompletionRequest(BaseModel):
     top_p: float = Field(default=1.0, strict=True, gt=0, le=1, allow_inf_nan=False)
     n: int = Field(default=1, strict=True, ge=1, le=1, deprecated=True,
                    description="Compatibility field; only one completion is supported.")
-    stop: Optional[List[Annotated[str, Field(min_length=1)]]] = None
+    stop: Optional[Annotated[
+        List[Annotated[str, Field(min_length=1)]],
+        Field(min_length=1, max_length=LIMITS.stop_sequences),
+    ]] = None
 
     @model_validator(mode="after")
     def validate_options(self):
         if self.regex is not None and self.json_schema is not None:
             raise ValueError("Specify either regex or json_schema, not both")
         # Truncating at a stop string could cut constrained output short.
-        if self.stop and self.regex is not None:
+        if self.stop is not None and self.regex is not None:
             raise ValueError("stop is unsupported with regex output; the regex determines completion")
-        if self.stop and self.json_schema is not None:
+        if self.stop is not None and self.json_schema is not None:
             raise ValueError("stop is unsupported with JSON output; the schema determines completion")
         if self.__dict__["compact_json"]:
             raise ValueError("compact_json=true is no longer supported; format JSON in the client")
+        if sum(len(message.content) for message in self.messages) > LIMITS.prompt_chars:
+            raise ValueError(
+                f"messages exceed the limit of {LIMITS.prompt_chars} content characters in total"
+            )
         return self
 
 
@@ -152,6 +197,38 @@ def generate_loaded(request: ChatCompletionRequest, engine):
     return engine.generate(**prepare_generation(request, engine))
 
 
+class RequestCapacityMiddleware:
+    """Bound chat completions generating or waiting for an engine, streams included.
+
+    Each request owns its engine for the whole generation, so without a bound
+    waiting requests would queue on the engine locks without limit.
+    """
+
+    def __init__(self, app, *, capacity: int):
+        self.app = app
+        self.capacity = capacity
+        self.active = 0
+
+    async def __call__(self, scope, receive, send):
+        if (scope["type"] != "http" or scope.get("method") != "POST"
+                or scope.get("path", "").rstrip("/") != "/v1/chat/completions"):
+            return await self.app(scope, receive, send)
+        # No await between the check and the increment: admission is atomic on
+        # the event loop. The count is released once the response, including a
+        # stream, has finished or been abandoned.
+        if self.active >= self.capacity:
+            response = JSONResponse(
+                status_code=429, content={"detail": "Generation capacity reached; retry later"},
+                headers={"Retry-After": "1"},
+            )
+            return await response(scope, receive, send)
+        self.active += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.active -= 1
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _engines
@@ -196,6 +273,7 @@ app = FastAPI(
     docs_url="/docs" if os.environ.get("ONYX_API_DOCS", "1") == "1" else None,
     redoc_url=None,
 )
+app.add_middleware(RequestCapacityMiddleware, capacity=LIMITS.active_requests)
 
 
 def format_messages_as_prompt(messages: List[ChatMessage]) -> str:
@@ -227,14 +305,28 @@ def format_messages_for_engine(messages: List[ChatMessage], tokenizer) -> str:
         for msg in messages
     ]
 
+    # Qwen3 templates open a <think> block by default, which regex and JSON
+    # constraints would have to fight. Other templates ignore the switch;
+    # templates whose signature rejects it are retried without it.
+    for options in ({"enable_thinking": False}, {}):
+        try:
+            return apply_chat_template(
+                chat_messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                **options,
+            )
+        except TypeError:
+            continue
+    return format_messages_as_prompt(messages)
+
+
+def encode_text(tokenizer, text: str) -> List[int]:
+    """Encode text alone, without the BOS token some tokenizers prepend."""
     try:
-        return apply_chat_template(
-            chat_messages,
-            tokenize=False,
-            add_generation_prompt=True,
-        )
+        return list(tokenizer.encode(text, add_special_tokens=False))
     except TypeError:
-        return format_messages_as_prompt(messages)
+        return list(tokenizer.encode(text))
 
 
 def resolve_stop_tokens(
@@ -245,7 +337,7 @@ def resolve_stop_tokens(
     stop_sequences = [[token] for token in (eos if isinstance(eos, list) else [eos])
                       if token is not None]
     for sequence in stop or []:
-        ids = tokenizer.encode(sequence)
+        ids = encode_text(tokenizer, sequence)
         if ids:
             stop_sequences.append(ids)
 
@@ -270,6 +362,30 @@ def completion_reason(metrics: Dict[str, Any], stopped: bool = False) -> str:
     if reason not in ("stop", "length", "grammar_complete"):
         raise RuntimeError("Generation did not report a valid finish reason")
     return reason
+
+
+def validate_json_completion(schema: Dict[str, Any], output: str) -> None:
+    """Check completed JSON output against its schema before it reaches the client.
+
+    The grammar already enforces the schema, so a mismatch is a server error.
+    Without the Rust extension this fails closed, as generation itself would.
+    """
+    from onyx._rust import validate_json_output
+
+    try:
+        validate_json_output(json.dumps(schema), output)
+    except ValueError as error:
+        raise RuntimeError(f"Completed output does not satisfy its JSON schema: {error}") from error
+
+
+def stream_error(error: Exception) -> Dict[str, Any]:
+    # A ValueError means the request cannot be satisfied, e.g. an invalid
+    # pattern or a grammar this vocabulary cannot complete, and its message is
+    # for the client. Details of any other failure stay in the server log.
+    if isinstance(error, ValueError):
+        return {"error": {"message": str(error), "type": "invalid_request"}}
+    logger.error("Streaming chat completion failed", exc_info=error)
+    return {"error": {"message": "Internal server error", "type": "server_error"}}
 
 
 def truncate_at_stop(text: str, stop: Optional[List[str]]) -> str:
@@ -334,6 +450,7 @@ def create_streaming_response(request: ChatCompletionRequest, engine) -> Generat
     yield chunk(ChatCompletionChunkDelta(role="assistant"))
     try:
         pending = ""
+        streamed = []
         stopped = False
         terminal = None
         ensure_loaded(engine)
@@ -345,17 +462,20 @@ def create_streaming_response(request: ChatCompletionRequest, engine) -> Generat
                 pending += text
                 text, pending, stopped = flush_stream_text(pending, request.stop)
                 if text:
+                    streamed.append(text)
                     yield chunk(ChatCompletionChunkDelta(content=text))
                 if stopped:
                     break
         reason = completion_reason(terminal or {}, stopped)
         if pending and not stopped:
+            streamed.append(pending)
             yield chunk(ChatCompletionChunkDelta(content=pending))
+        if request.json_schema is not None and reason != "length":
+            # The text has streamed already; an error replaces the finish reason.
+            validate_json_completion(request.json_schema, "".join(streamed))
         yield chunk(ChatCompletionChunkDelta(), reason)
     except Exception as error:
-        kind = "invalid_request" if isinstance(error, ValueError) else "server_error"
-        payload = {"error": {"message": str(error), "type": kind}}
-        yield f"data: {json.dumps(payload)}\n\n"
+        yield f"data: {json.dumps(stream_error(error))}\n\n"
     yield "data: [DONE]\n\n"
 
 
@@ -425,6 +545,8 @@ async def create_chat_completion(request: ChatCompletionRequest):
                 raise HTTPException(status_code=400, detail=str(error)) from error
         text = truncate_at_stop(output, request.stop)
         reason = completion_reason(metrics, text != output)
+        if request.json_schema is not None and reason != "length":
+            await run_in_threadpool(validate_json_completion, request.json_schema, text)
         prompt_tokens = metrics.get("prompt_tokens", 0)
         completion_tokens = metrics.get("generated_tokens", 0)
         return ChatCompletionResponse(
@@ -441,7 +563,9 @@ async def create_chat_completion(request: ChatCompletionRequest):
     except HTTPException:
         raise
     except Exception as error:
-        raise HTTPException(status_code=500, detail=str(error)) from error
+        # Details of an unexpected failure stay in the server log.
+        logger.exception("Chat completion failed")
+        raise HTTPException(status_code=500, detail="Internal server error") from error
 
 
 if __name__ == "__main__":
