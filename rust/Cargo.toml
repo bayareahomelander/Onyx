@@ -16,5 +16,3 @@ extension-module = ["pyo3/extension-module"]
 [dependencies]
 onyx-grammar = { path = "../crates/onyx-grammar" }
 pyo3 = "0.22"
-regex = "1"
-serde_json = "1"

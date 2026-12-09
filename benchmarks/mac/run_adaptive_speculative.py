@@ -9,8 +9,7 @@ easy to inspect.
 """
 
 from onyx.adaptive import AdaptiveSpeculativeEngine
-from onyx.engine import get_device_info
-from onyx.evaluator import Evaluator
+from evaluator import Evaluator, get_device_info
 
 
 DRAFT_MODEL = "mlx-community/Qwen2.5-0.5B-Instruct-4bit"

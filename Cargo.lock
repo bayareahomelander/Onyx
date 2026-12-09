@@ -95,8 +95,6 @@ version = "0.1.0"
 dependencies = [
  "onyx-grammar",
  "pyo3",
- "regex",
- "serde_json",
 ]
 
 [[package]]

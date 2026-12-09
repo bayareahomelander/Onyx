@@ -16,8 +16,7 @@ import time
 sys.path.insert(0, ".")
 
 from onyx.speculative import SpeculativeEngine
-from onyx.engine import get_device_info
-from onyx.evaluator import Evaluator
+from evaluator import Evaluator, get_device_info
 
 
 def main():

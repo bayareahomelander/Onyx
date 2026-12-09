@@ -104,7 +104,10 @@ replace inference and native grammar validation on Apple Silicon.
 
 ## Mac benchmarks
 
-These benchmarks used Apple Silicon and 4-bit quantized Qwen models.
+These benchmarks used Apple Silicon and 4-bit quantized Qwen models. Their
+scripts are in [`benchmarks/mac/`](benchmarks/mac); after the Mac setup, run
+one from the repository root, such as
+`python benchmarks/mac/run_speculative_grammar.py`.
 
 ### Grammar-aware speculative decoding
 
@@ -142,6 +145,7 @@ onyx/                 Apple Silicon inference and API
 rust/                 Apple Silicon package's PyO3 bindings over onyx-grammar
 examples/             Python usage examples
 tests/                Apple Silicon tests
+benchmarks/mac/       Apple Silicon benchmark scripts
 onyx_cuda/            NVIDIA CUDA package: Python source, PyO3 bindings, tests, and docs
 ```
 

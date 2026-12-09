@@ -1,6 +1,15 @@
+"""Shared reporting helpers for the Apple Silicon benchmark scripts in this directory."""
+
 import statistics
 from datetime import datetime
 from typing import Dict, List, Optional, Any
+
+
+def get_device_info() -> dict:
+    import mlx.core as mx
+
+    return {"device": str(mx.default_device()), "mlx_available": True}
+
 
 class Evaluator:
     @staticmethod

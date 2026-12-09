@@ -1,12 +1,10 @@
 //! Onyx Rust backend (Apple Silicon / MLX PyO3 wrapper).
 //!
-//! Thin PyO3 binding over the shared `onyx-grammar` core crate, plus
-//! legacy utility exports kept for `onyx/__init__.py` compatibility.
+//! Thin PyO3 binding over the shared `onyx-grammar` core crate.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyByteArray;
-use regex::Regex;
 
 use onyx_grammar::{
     ConstraintError, GrammarConstraint as CoreGrammarConstraint, DEFAULT_SCAN_CACHE_ENTRIES,
@@ -162,85 +160,10 @@ fn validate_json_output(py: Python<'_>, schema: &str, output: &str) -> PyResult<
         .map_err(PyValueError::new_err)
 }
 
-/// Pre-compiled regex validator retained for legacy `onyx.__init__` / FFI benchmark compatibility.
-#[pyclass(module = "onyx._rust")]
-pub struct RegexValidator {
-    pattern: Regex,
-    pattern_str: String,
-}
-
-#[pymethods]
-impl RegexValidator {
-    #[new]
-    fn new(pattern: &str) -> PyResult<Self> {
-        let compiled = Regex::new(pattern)
-            .map_err(|e| PyValueError::new_err(format!("Invalid regex pattern: {}", e)))?;
-
-        Ok(RegexValidator {
-            pattern: compiled,
-            pattern_str: pattern.to_string(),
-        })
-    }
-
-    fn validate(&self, text: &str) -> bool {
-        self.pattern.is_match(text)
-    }
-
-    fn pattern(&self) -> &str {
-        &self.pattern_str
-    }
-
-    fn __repr__(&self) -> String {
-        format!("RegexValidator(pattern='{}')", self.pattern_str)
-    }
-}
-
-/// Returns a greeting message to verify the Rust extension is working.
-#[pyfunction]
-fn hello() -> PyResult<String> {
-    Ok("Hello from Onyx Rust backend! Grammar engine ready.".to_string())
-}
-
-/// Returns version information about the Rust backend.
-#[pyfunction]
-fn version() -> PyResult<String> {
-    Ok(env!("CARGO_PKG_VERSION").to_string())
-}
-
-/// Lightweight grammar validation helper.
-#[pyfunction]
-fn validate_grammar(input: &str, grammar_type: &str) -> PyResult<bool> {
-    match grammar_type.to_ascii_lowercase().as_str() {
-        "json" => Ok(serde_json::from_str::<serde_json::Value>(input).is_ok()),
-        "sql" => {
-            let upper = input.trim_start().to_ascii_uppercase();
-            Ok(upper.starts_with("SELECT")
-                || upper.starts_with("INSERT")
-                || upper.starts_with("UPDATE")
-                || upper.starts_with("DELETE"))
-        }
-        _ => Ok(false),
-    }
-}
-
-/// Validate a string against a regex pattern (one-shot, no pre-compilation).
-#[pyfunction]
-fn validate_regex_oneshot(text: &str, pattern: &str) -> PyResult<bool> {
-    let re = Regex::new(pattern)
-        .map_err(|e| PyValueError::new_err(format!("Invalid regex pattern: {}", e)))?;
-    Ok(re.is_match(text))
-}
-
 #[pymodule]
 fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(hello, m)?)?;
-    m.add_function(wrap_pyfunction!(version, m)?)?;
-    m.add_function(wrap_pyfunction!(validate_grammar, m)?)?;
-    m.add_function(wrap_pyfunction!(validate_regex_oneshot, m)?)?;
     m.add_function(wrap_pyfunction!(validate_json_schema, m)?)?;
     m.add_function(wrap_pyfunction!(validate_json_output, m)?)?;
-
-    m.add_class::<RegexValidator>()?;
     m.add_class::<GrammarConstraint>()?;
 
     Ok(())
@@ -249,27 +172,6 @@ fn _rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_validate_grammar_json() {
-        assert!(validate_grammar(r#"{"key":"value"}"#, "json").unwrap());
-        assert!(validate_grammar("[1, 2, 3]", "JSON").unwrap());
-        assert!(!validate_grammar(r#"{"key":"#, "json").unwrap());
-        assert!(!validate_grammar("not json", "json").unwrap());
-    }
-
-    #[test]
-    fn test_validate_grammar_sql() {
-        assert!(validate_grammar("SELECT * FROM users", "sql").unwrap());
-        assert!(validate_grammar("  select * from users", "SQL").unwrap());
-        assert!(!validate_grammar("DROP TABLE users", "sql").unwrap());
-        assert!(!validate_grammar("not sql", "sql").unwrap());
-    }
-
-    #[test]
-    fn test_validate_grammar_unknown_type() {
-        assert!(!validate_grammar("anything", "unknown").unwrap());
-    }
 
     fn with_python<T>(test: impl FnOnce(Python<'_>) -> T) -> T {
         pyo3::prepare_freethreaded_python();

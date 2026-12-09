@@ -1,61 +1,44 @@
 """basic tests for Onyx."""
 
+import importlib
+import sys
+
+import pytest
+
+import onyx  # imported first, so a test can swap the module out and restore it
+
+RUST_EXPORTS = ["GrammarConstraint", "validate_json_output", "validate_json_schema"]
+PROTOTYPE_EXPORTS = ["hello", "version", "validate_grammar", "validate_regex_oneshot",
+                     "RegexValidator"]
+
 
 def test_import():
     """test that onyx can be imported."""
-    import onyx
     assert onyx.__version__ == "0.1.0"
 
 
-def test_hello():
-    """test the hello function."""
-    import onyx
-    result = onyx.hello()
-    assert "Onyx" in result
+def test_package_exports_the_rust_grammar_api():
+    """test that the grammar engine API is re-exported, without the old prototypes."""
+    rust = pytest.importorskip("onyx._rust")
+
+    assert onyx.RUST_AVAILABLE is True
+    assert onyx.__all__ == ["RUST_AVAILABLE", "__version__", *RUST_EXPORTS]
+    for name in RUST_EXPORTS:
+        assert getattr(onyx, name) is getattr(rust, name)
+    for name in PROTOTYPE_EXPORTS:
+        assert not hasattr(onyx, name) and not hasattr(rust, name)
+    onyx.validate_json_schema('{"type": "integer"}')
+    assert onyx.validate_json_output('{"type": "integer"}', " 7 ") == "7"
+    with pytest.raises(ValueError):
+        onyx.validate_json_output('{"type": "integer"}', '"seven"')
 
 
-def test_version():
-    """test the version function."""
-    import onyx
-    result = onyx.version()
-    assert result == onyx.__version__
+def test_package_imports_without_the_rust_extension(monkeypatch):
+    """test that a missing extension disables, rather than breaks, the package."""
+    monkeypatch.setitem(sys.modules, "onyx._rust", None)
+    monkeypatch.delitem(sys.modules, "onyx")
+    fallback = importlib.import_module("onyx")
 
-
-def test_validate_json():
-    """test JSON grammar validation."""
-    import onyx
-    assert onyx.validate_grammar('{"key": "value"}', "json") == True
-    assert onyx.validate_grammar('[1, 2, 3]', "json") == True
-    assert onyx.validate_grammar('{"key":', "json") == False
-    assert onyx.validate_grammar('not json', "json") == False
-
-
-def test_validate_sql():
-    """test SQL grammar validation."""
-    import onyx
-    assert onyx.validate_grammar('SELECT * FROM users', "sql") == True
-    assert onyx.validate_grammar('INSERT INTO users VALUES (1)', "sql") == True
-    assert onyx.validate_grammar('  select * from users', "sql") == True
-    assert onyx.validate_grammar('DROP TABLE users', "sql") == False
-    assert onyx.validate_grammar('not sql', "sql") == False
-
-
-def test_validate_unknown_grammar_type():
-    """test unsupported grammar type validation."""
-    import onyx
-    assert onyx.validate_grammar('anything', "unknown") == False
-
-
-def test_engine_creation():
-    """test engine can be created."""
-    from onyx.engine import OnyxEngine
-    engine = OnyxEngine()
-    assert engine is not None
-
-
-def test_device_info():
-    """test device info retrieval."""
-    from onyx.engine import get_device_info
-    info = get_device_info()
-    assert "device" in info
-    assert "mlx_available" in info
+    assert fallback.RUST_AVAILABLE is False
+    assert fallback.__all__ == ["RUST_AVAILABLE", "__version__"]
+    assert not any(hasattr(fallback, name) for name in RUST_EXPORTS)
