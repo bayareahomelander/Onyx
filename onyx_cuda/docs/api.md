@@ -75,7 +75,8 @@ match non-ASCII digits and letters. A `pattern` accepts a portable subset with
 JSON Schema's meanings: `\d` and `\w` are ASCII, and `.` does not match line
 breaks. Escapes other than `\d`, `\D`, `\w`, `\W`, `\n`, `\r`, `\t`, `\f`, and
 escaped punctuation (such as `\s`), character-class set operations, nested
-classes, and groups other than ordinary and noncapturing ones are rejected.
+classes, a `]` at the start of a class unless escaped as `\]`, and groups
+other than ordinary and noncapturing ones are rejected.
 Neither form supports lookaround or backreferences. Both allow only tokens
 after which a match is still reachable, and for a `pattern` only at a length
 within the string's `minLength` and `maxLength`. A `regex` that can never

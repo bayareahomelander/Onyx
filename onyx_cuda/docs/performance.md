@@ -47,6 +47,15 @@ target-only. JSON cases measured 2.146x, up from 2.112x. Every other category
 was about 1-2% lower than on September 28, including ones the 0.2.0 changes do
 not touch; other work on the machine used about one CPU core during the run.
 
+## December 9 rerun
+
+On December 9 the benchmark ran again with the changes made since 0.2.0,
+including the shared grammar engine and compiling each request's grammar once.
+It measured 1.476x with graph recovery and 1.357x with scalar recovery. Every
+total was within 0.1% of December 7, every output matched December 7's token
+for token, and acceptance and recovery counts were unchanged. Regex and JSON
+requests took 2-4 ms less each, which shows only in the shortest cases.
+
 ## Earlier measurements
 
 Earlier on September 28, before draft catch-up steps were folded into the next

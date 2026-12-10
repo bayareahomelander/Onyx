@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixes
+
+- A schema `pattern` may now use `(` and `?` inside a character class, as in
+  `[(?]`, where they are ordinary characters. Such patterns previously returned
+  HTTP 400 as unsupported groups.
+- A schema with both `const` and `enum` now compares numbers by value, so
+  `{"const": 1, "enum": [1.0, 2]}` is accepted instead of returning HTTP 400.
+  For the same reason, an `enum` that lists one number in two forms, such as
+  `[1, 1.0]`, now returns HTTP 400 for duplicate values, as `[1, 1]` already
+  did.
+- A `pattern` character class that starts with an unescaped `]`, such as
+  `[]a]`, now returns HTTP 400; write `\]` instead. JSON Schema reads `[]` as
+  an empty class, while Rust regex reads that `]` as a literal, so these
+  patterns were accepted but enforced with Rust's meaning.
+
 ### Changes
 
 - Compiling a request's regex or JSON Schema no longer stalls the server. It
@@ -14,6 +29,14 @@
   to six times per request, nine for greedy `n=4`, and output validation no
   longer compiles patterns at all. A greedy request with `n` above 1 decodes
   and validates its output once.
+
+### Packaging
+
+- The native grammar engine moved to the repository's shared
+  `crates/onyx-grammar` crate, which the Mac package also uses, and
+  `Cargo.lock` moved to the repository root. `onyx_cuda/rust` now holds only
+  the Python bindings, so build from a full clone: a copy of `onyx_cuda/`
+  alone no longer contains the engine.
 
 ## 0.2.0 - 2026-12-07
 
