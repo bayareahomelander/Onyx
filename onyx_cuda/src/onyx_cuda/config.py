@@ -81,6 +81,13 @@ def resolve_model_selection(*, target_model: str | None = None, target_revision:
     )
 
 
+def resolve_vram_guard(value: str | None = None) -> str:
+    value = value if value is not None else os.environ.get("ONYX_VRAM_GUARD", "on")
+    if value not in ("on", "off"):
+        raise ValueError("ONYX_VRAM_GUARD must be on or off")
+    return value
+
+
 # Settings for removed features, with the value that matched current behavior.
 REMOVED_SETTINGS = {"ONYX_GREEDY_BACKEND": "torch", "ONYX_SPECULATIVE_MODE": "fixed"}
 

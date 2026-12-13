@@ -51,10 +51,11 @@ def test_startup_selection_is_frozen_and_metadata_is_observed(monkeypatch, gamma
     monkeypatch.setenv("ONYX_TARGET_MODEL", "example/target")
     monkeypatch.setenv("ONYX_DRAFT_MODEL", "example/draft")
 
-    def load(name, *, revision):
+    def load(name, *, revision, **_kw):
         calls.append((name, revision))
         return model.LoadedModel(SimpleNamespace(dtype=torch.float16, _onyx_model_id=name), object(), "a" * 40)
 
+    monkeypatch.setattr(model, "_preflight_pair_vram", lambda *a, **k: None)
     monkeypatch.setattr(model, "load_model", load)
     monkeypatch.setattr(model, "_require_compatible_models", lambda *_: None)
     app = server.create_app(gamma=gamma, target_revision="release")
@@ -101,6 +102,7 @@ def test_custom_revision_resolves_once_and_pins_tokenizer_and_weights(monkeypatc
         return Weights()
     monkeypatch.setattr(model.AutoModelForCausalLM, "from_pretrained", weights)
     monkeypatch.setattr(model, "_validate_tokenizer", lambda *_: None)
+    monkeypatch.setattr(model, "_check_vram_fit", lambda *a, **k: None)
     monkeypatch.setattr(model, "_validate_runtime", lambda *_: None)
     loaded = model.load_model("example/custom", revision=requested)
     assert loaded.model_id == "example/custom"
@@ -172,10 +174,241 @@ def test_runtime_probe_exercises_cache_replay(broken):
 def test_failed_model_load_prevents_application_startup(monkeypatch):
     def fail(*a, **kw):
         raise RuntimeError("Selected model does not fit on CUDA")
+    monkeypatch.setattr(model, "_preflight_pair_vram", lambda *a, **k: None)
     monkeypatch.setattr(model, "load_model", fail)
     with pytest.raises(RuntimeError, match="does not fit"):
         with TestClient(server.create_app(target_model="example/custom")):
             pytest.fail("Application became ready")
+
+
+def test_vram_guard_setting_validation_and_startup_freezing(monkeypatch):
+    from onyx_cuda.config import resolve_vram_guard
+
+    assert resolve_vram_guard() == "on"
+    assert resolve_vram_guard("off") == "off"
+    monkeypatch.setenv("ONYX_VRAM_GUARD", "off")
+    assert resolve_vram_guard() == "off"
+
+    for bad in ("true", "1", "yes", "free", ""):
+        monkeypatch.setenv("ONYX_VRAM_GUARD", bad)
+        with pytest.raises(ValueError, match="ONYX_VRAM_GUARD must be on or off"):
+            resolve_vram_guard()
+        with pytest.raises(ValueError, match="ONYX_VRAM_GUARD must be on or off"):
+            server.create_app(engine=object())
+
+    # The app freezes ONYX_VRAM_GUARD at creation time.
+    seen = []
+    monkeypatch.setenv("ONYX_VRAM_GUARD", "off")
+    monkeypatch.setattr(
+        server, "_load_configured_engine",
+        lambda gamma, selection, *, vram_guard=None: seen.append(vram_guard) or object(),
+    )
+    app = server.create_app()
+    monkeypatch.setenv("ONYX_VRAM_GUARD", "on")
+    with TestClient(app):
+        pass
+    assert seen == ["off"]
+
+
+def test_vram_guard_fails_fast_before_loading_weights_and_supports_opt_out(monkeypatch):
+    import onyx_cuda.preflight as preflight
+
+    gib = 1024 ** 3
+    config = SimpleNamespace(_commit_hash="a" * 40)
+    monkeypatch.setattr(model, "require_cuda", lambda: torch.device("cuda:0"))
+    monkeypatch.setattr(model.AutoConfig, "from_pretrained", lambda *a, **k: config)
+    monkeypatch.setattr(model.AutoTokenizer, "from_pretrained", lambda *a, **k: object())
+    monkeypatch.setattr(model, "_validate_tokenizer", lambda *_: None)
+    monkeypatch.setattr(model, "_validate_runtime", lambda *_: None)
+    monkeypatch.setattr(preflight, "estimate_memory", lambda cfg, *a, **k: {"fp16_weight_bytes": int(15.26 * gib)})
+    empty_calls = []
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (int(4.96 * gib), int(6.00 * gib)))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_calls.append(1))
+    monkeypatch.setattr(model.AutoModelForCausalLM, "from_pretrained", lambda *a, **k: pytest.fail("Loaded weights"))
+
+    with pytest.raises(RuntimeError) as exc:
+        model.load_model("example/large")
+    message = str(exc.value)
+    assert "example/large" in message
+    assert "15.26 GiB" in message
+    assert "4.96 GiB free" in message
+    assert "6.00 GiB total" in message
+    assert "ONYX_TARGET_MODEL" in message
+    assert "ONYX_DRAFT_MODEL" in message
+    assert "ONYX_VRAM_GUARD=off" in message
+    assert empty_calls == [1]
+
+    # Opting out bypasses estimation and VRAM queries and proceeds to weight loading.
+    loaded_weights = []
+    class FakeWeights:
+        def eval(self):
+            return self
+    monkeypatch.setattr(model.AutoModelForCausalLM, "from_pretrained",
+                        lambda name, **kw: loaded_weights.append(name) or FakeWeights())
+    monkeypatch.setattr(preflight, "estimate_memory", lambda *a, **k: pytest.fail("Ran estimator when guard=off"))
+    monkeypatch.setenv("ONYX_VRAM_GUARD", "off")
+    loaded = model.load_model("example/large")
+    assert loaded.model_id == "example/large"
+    assert loaded_weights == ["example/large"]
+
+
+def test_vram_guard_reclaims_cached_memory_before_rejecting(monkeypatch):
+    import onyx_cuda.preflight as preflight
+
+    gib = 1024 ** 3
+    config = SimpleNamespace(_commit_hash="a" * 40)
+    monkeypatch.setattr(model, "require_cuda", lambda: torch.device("cuda:0"))
+    monkeypatch.setattr(model.AutoConfig, "from_pretrained", lambda *a, **k: config)
+    monkeypatch.setattr(model.AutoTokenizer, "from_pretrained", lambda *a, **k: object())
+    monkeypatch.setattr(model, "_validate_tokenizer", lambda *_: None)
+    monkeypatch.setattr(model, "_validate_runtime", lambda *_: None)
+    monkeypatch.setattr(preflight, "estimate_memory", lambda cfg, *a, **k: {"fp16_weight_bytes": int(3.80 * gib)})
+    readings = iter([(int(3.00 * gib), int(6.00 * gib)), (int(4.96 * gib), int(6.00 * gib))])
+    reclaimed = []
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: next(readings))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: reclaimed.append(1))
+    class FakeWeights:
+        def eval(self):
+            return self
+    monkeypatch.setattr(model.AutoModelForCausalLM, "from_pretrained", lambda *a, **k: FakeWeights())
+
+    loaded = model.load_model("example/fits-after-reclaim")
+    assert loaded.model_id == "example/fits-after-reclaim"
+    assert reclaimed == [1]
+
+
+def test_pair_vram_guard_checks_combined_weights_before_loading_target(monkeypatch):
+    import onyx_cuda.preflight as preflight
+
+    gib = 1024 ** 3
+    sizes = {"example/target": int(4.00 * gib), "example/draft": int(1.50 * gib)}
+    monkeypatch.setattr(model, "require_cuda", lambda: torch.device("cuda:0"))
+    monkeypatch.setattr(model.AutoConfig, "from_pretrained",
+                        lambda name, **kw: SimpleNamespace(_commit_hash="a" * 40, _id=name))
+    monkeypatch.setattr(preflight, "estimate_memory", lambda cfg, *a, **k: {"fp16_weight_bytes": sizes[cfg._id]})
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _device: (int(4.96 * gib), int(6.00 * gib)))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(model, "load_model", lambda *a, **k: pytest.fail("Started loading target weights"))
+
+    # Target alone (4.00 GiB) fits in 4.96 GiB free, but target + draft (5.50 GiB) does not.
+    selection = resolve_model_selection(target_model="example/target", draft_model="example/draft")
+    with pytest.raises(RuntimeError) as exc:
+        model.load_model_pair(include_draft=True, selection=selection)
+    message = str(exc.value)
+    assert "example/target (4.00 GiB)" in message
+    assert "example/draft (1.50 GiB)" in message
+    assert "5.50 GiB" in message
+    assert "4.96 GiB free" in message
+    assert "6.00 GiB total" in message
+    assert "ONYX_SPECULATIVE_GAMMA=0" in message
+
+    # Target-only mode (include_draft=False) only checks the target and succeeds.
+    loaded_targets = []
+    monkeypatch.setattr(model, "load_model", lambda name, **kw: loaded_targets.append(name) or SimpleNamespace())
+    pair = model.load_model_pair(include_draft=False, selection=selection)
+    assert pair.draft is None and loaded_targets == ["example/target"]
+
+
+def test_pytest_gpu_selection_options_and_8b_gate_collection(monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("onyx_test_conftest", Path(__file__).with_name("conftest.py"))
+    conftest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(conftest)
+
+    def make_config(**options):
+        values = {
+            "--require-cuda": False,
+            "--target-model": None,
+            "--target-revision": None,
+            "--draft-model": None,
+            "--draft-revision": None,
+            **options,
+        }
+        return SimpleNamespace(getoption=lambda name: values[name])
+
+    class FakeItem:
+        def __init__(self, *markers):
+            self._markers = set(markers)
+            self.added = []
+
+        def get_closest_marker(self, name):
+            return object() if name in self._markers else None
+
+        def add_marker(self, marker):
+            self.added.append(marker)
+
+    # Ambient environment variables never leak into pytest CLI model selection.
+    monkeypatch.setenv("ONYX_TARGET_MODEL", "example/ambient")
+    monkeypatch.setenv("ONYX_TARGET_REVISION", "ambient-branch")
+    default_cfg = make_config()
+    default_sel = conftest._gpu_selection_from_config(default_cfg)
+    assert default_sel == resolve_model_selection(
+        target_model=DEFAULT_TARGET_MODEL,
+        target_revision=MODEL_REVISIONS[DEFAULT_TARGET_MODEL],
+        draft_model=DEFAULT_DRAFT_MODEL,
+        draft_revision=MODEL_REVISIONS[DEFAULT_DRAFT_MODEL],
+    )
+    assert conftest._is_default_gpu_selection(default_sel)
+
+    override_cfg = make_config(**{"--target-model": "Qwen/Qwen2.5-1.5B-Instruct"})
+    override_sel = conftest._gpu_selection_from_config(override_cfg)
+    assert override_sel.target_model == "Qwen/Qwen2.5-1.5B-Instruct"
+    assert override_sel.target_revision == MODEL_REVISIONS["Qwen/Qwen2.5-1.5B-Instruct"]
+    assert override_sel.draft_model == DEFAULT_DRAFT_MODEL
+    assert override_sel.draft_revision == MODEL_REVISIONS[DEFAULT_DRAFT_MODEL]
+    assert not conftest._is_default_gpu_selection(override_sel)
+
+    unpinned_sel = conftest._gpu_selection_from_config(make_config(**{"--target-model": "example/custom"}))
+    assert unpinned_sel.target_model == "example/custom" and unpinned_sel.target_revision is None
+
+    with pytest.raises(pytest.UsageError, match="repository IDs"):
+        conftest.pytest_configure(make_config(**{"--target-model": "../weights"}))
+    with pytest.raises(pytest.UsageError, match="--target-revision"):
+        conftest.pytest_configure(make_config(**{"--target-revision": " "}))
+
+    monkeypatch.setattr(conftest.torch.cuda, "is_available", lambda: True)
+    general_default, gate_default = FakeItem("gpu"), FakeItem("gpu", "gpu_8b")
+    conftest.pytest_collection_modifyitems(default_cfg, [general_default, gate_default])
+    assert not general_default.added and not gate_default.added
+
+    general_override, gate_override = FakeItem("gpu"), FakeItem("gpu", "gpu_8b")
+    conftest.pytest_collection_modifyitems(override_cfg, [general_override, gate_override])
+    assert not general_override.added
+    assert len(gate_override.added) == 1 and gate_override.added[0].name == "skip"
+
+
+@pytest.mark.gpu
+def test_real_vram_guard_rejects_default_8b_on_small_gpu_without_loading_weights(monkeypatch):
+    free_bytes, total_bytes = torch.cuda.mem_get_info(torch.device("cuda:0"))
+    if free_bytes >= 15 * 1024 ** 3:
+        pytest.skip(f"GPU has {free_bytes / 1024 ** 3:.2f} GiB free; default 8B weights fit")
+    monkeypatch.setattr(
+        model.AutoModelForCausalLM, "from_pretrained",
+        lambda *a, **k: pytest.fail("Oversized 8B weights must never be loaded"),
+    )
+    torch.cuda.reset_peak_memory_stats()
+
+    with pytest.raises(RuntimeError) as pair_exc:
+        model.load_model_pair()
+    pair_msg = str(pair_exc.value)
+    assert DEFAULT_TARGET_MODEL in pair_msg
+    assert DEFAULT_DRAFT_MODEL in pair_msg
+    assert "free" in pair_msg and "total" in pair_msg
+    assert "ONYX_TARGET_MODEL" in pair_msg and "ONYX_DRAFT_MODEL" in pair_msg
+    assert "ONYX_VRAM_GUARD=off" in pair_msg
+
+    with pytest.raises(RuntimeError) as single_exc:
+        model.load_model(DEFAULT_TARGET_MODEL)
+    assert DEFAULT_TARGET_MODEL in str(single_exc.value)
+
+    with pytest.raises(RuntimeError) as server_exc:
+        with TestClient(server.create_app()):
+            pytest.fail("Server started despite oversized default pair")
+    assert DEFAULT_TARGET_MODEL in str(server_exc.value)
+    assert torch.cuda.max_memory_allocated() == 0
+    assert torch.cuda.memory_allocated() == 0
 
 
 @pytest.mark.gpu

@@ -1,5 +1,7 @@
 """CUDA model loading and draft/target compatibility."""
 
+from collections.abc import Sequence
+import gc
 from typing import NamedTuple
 import re
 
@@ -14,7 +16,8 @@ from transformers import (
 
 from onyx_cuda.device import require_cuda
 from onyx_cuda.config import (
-    DEFAULT_DRAFT_MODEL, DEFAULT_TARGET_MODEL, ModelSelection, resolve_model_selection, validate_model_id,
+    DEFAULT_DRAFT_MODEL, DEFAULT_TARGET_MODEL, ModelSelection, resolve_model_selection,
+    resolve_vram_guard, validate_model_id,
 )
 from onyx_cuda.prompt import format_prompt
 from onyx_cuda.revisions import MODEL_REVISIONS
@@ -47,33 +50,113 @@ class ModelMetadata(NamedTuple):
     revision: str
 
 
-def inspect_model(model_id: str, *, revision: str | None = None) -> ModelMetadata:
-    """Resolve and validate configuration/tokenizer without loading weights or CUDA."""
+def _inspect_config(model_id: str, *, revision: str | None = None) -> tuple[object, str]:
+    """Resolve and validate config/revision without loading tokenizer, weights, or CUDA."""
     validate_model_id(model_id)
     if revision is not None and (not isinstance(revision, str) or not revision.strip() or revision != revision.strip()):
         raise ValueError("Model revision must be a nonempty string without surrounding whitespace")
     requested_revision = revision or MODEL_REVISIONS.get(model_id)
     config = AutoConfig.from_pretrained(model_id, revision=requested_revision, trust_remote_code=False)
-    revision = getattr(config, "_commit_hash", None)
-    if not revision:
+    resolved = getattr(config, "_commit_hash", None)
+    if not resolved:
         raise RuntimeError(f"Could not resolve a revision for {model_id}")
-    if requested_revision and re.fullmatch(r"[a-fA-F0-9]{40}", requested_revision) and revision != requested_revision:
+    if requested_revision and re.fullmatch(r"[a-fA-F0-9]{40}", requested_revision) and resolved != requested_revision:
         raise RuntimeError(f"Resolved revision for {model_id} differs from the validation pin")
-    if not isinstance(revision, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", revision):
+    if not isinstance(resolved, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", resolved):
         raise RuntimeError(f"Could not resolve an immutable revision for {model_id}")
 
     if getattr(config, "quantization_config", None) is not None:
         raise ValueError("Prequantized models are unsupported; this loader uses FP16 weights")
+    return config, resolved
 
-    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision, trust_remote_code=False)
+
+def inspect_model(model_id: str, *, revision: str | None = None) -> ModelMetadata:
+    """Resolve and validate configuration/tokenizer without loading weights or CUDA."""
+    config, resolved = _inspect_config(model_id, revision=revision)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=resolved, trust_remote_code=False)
     _validate_tokenizer(tokenizer, config)
-    return ModelMetadata(config, tokenizer, revision)
+    return ModelMetadata(config, tokenizer, resolved)
 
 
-def load_model(model_id: str = MODEL_ID, *, revision: str | None = None) -> LoadedModel:
+def _cuda_vram_bytes(device: torch.device, *, required_bytes: int = 0) -> tuple[int, int]:
+    """Return (free_bytes, total_bytes) for device, reclaiming unused PyTorch cache if needed."""
+    free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+    if required_bytes >= free_bytes:
+        gc.collect()
+        torch.cuda.empty_cache()
+        free_bytes, total_bytes = torch.cuda.mem_get_info(device)
+    return free_bytes, total_bytes
+
+
+def _check_vram_fit(
+    device: torch.device,
+    models: Sequence[tuple[str, object]],
+    *,
+    vram_guard: str | None = None,
+) -> None:
+    """Fail fast before weight loading when FP16 weights alone exceed free CUDA VRAM."""
+    guard = resolve_vram_guard(vram_guard)
+    if guard == "off":
+        return
+    from onyx_cuda.preflight import estimate_memory
+
+    estimates = [
+        (model_id, estimate_memory(config)["fp16_weight_bytes"])
+        for model_id, config in models
+    ]
+    required_bytes = sum(weight_bytes for _, weight_bytes in estimates)
+    free_bytes, total_bytes = _cuda_vram_bytes(device, required_bytes=required_bytes)
+    if required_bytes >= free_bytes:
+        gib = 1024 ** 3
+        if len(estimates) == 1:
+            model_id, weight_bytes = estimates[0]
+            requirement = f"{model_id} requires {weight_bytes / gib:.2f} GiB"
+        else:
+            parts = " + ".join(
+                f"{model_id} ({weight_bytes / gib:.2f} GiB)"
+                for model_id, weight_bytes in estimates
+            )
+            requirement = f"{parts} require {required_bytes / gib:.2f} GiB"
+        raise RuntimeError(
+            f"Insufficient CUDA VRAM for FP16 model weights on {device}: {requirement}, "
+            f"but only {free_bytes / gib:.2f} GiB free of {total_bytes / gib:.2f} GiB total VRAM is available "
+            f"(plus KV cache and runtime overhead). Select smaller models with "
+            f"ONYX_TARGET_MODEL / ONYX_DRAFT_MODEL (or set ONYX_SPECULATIVE_GAMMA=0 for target-only, "
+            f"or ONYX_VRAM_GUARD=off to bypass this check)."
+        )
+
+
+def _preflight_pair_vram(
+    selection: ModelSelection,
+    *,
+    include_draft: bool,
+    vram_guard: str,
+) -> None:
+    """Check combined target (+ draft) FP16 weights against free VRAM before loading any model."""
+    if vram_guard == "off":
+        return
+    device = require_cuda()
+    models = [
+        (selection.target_model, _inspect_config(selection.target_model, revision=selection.target_revision)[0])
+    ]
+    if include_draft:
+        models.append(
+            (selection.draft_model, _inspect_config(selection.draft_model, revision=selection.draft_revision)[0])
+        )
+    _check_vram_fit(device, models, vram_guard=vram_guard)
+
+
+def load_model(
+    model_id: str = MODEL_ID,
+    *,
+    revision: str | None = None,
+    vram_guard: str | None = None,
+) -> LoadedModel:
     """Load a pinned bundled model, or resolve an explicitly selected model/revision."""
+    guard = resolve_vram_guard(vram_guard)
     device = require_cuda()
     config, tokenizer, revision = inspect_model(model_id, revision=revision)
+    _check_vram_fit(device, [(model_id, config)], vram_guard=guard)
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
         revision=revision,
@@ -188,14 +271,28 @@ def require_compatible_metadata(draft: ModelMetadata, target: ModelMetadata) -> 
     # grammar bytes, decodes output, and determines acceptance/termination.
 
 
-def load_model_pair(*, include_draft: bool = True, selection: ModelSelection | None = None) -> LoadedModelPair:
+def load_model_pair(
+    *,
+    include_draft: bool = True,
+    selection: ModelSelection | None = None,
+    vram_guard: str | None = None,
+) -> LoadedModelPair:
     """Load the target and, when requested, a compatible draft on cuda:0."""
+    guard = resolve_vram_guard(vram_guard)
     selection = selection if selection is not None else resolve_model_selection()
-    target = load_model(selection.target_model, revision=selection.target_revision)
+    _preflight_pair_vram(selection, include_draft=include_draft, vram_guard=guard)
+    target = load_model(selection.target_model, revision=selection.target_revision, vram_guard=guard)
     if not include_draft:
         return LoadedModelPair(None, target)
-    draft = load_model(selection.draft_model, revision=selection.draft_revision)
-    _require_compatible_models(draft, target)
+    try:
+        draft = load_model(selection.draft_model, revision=selection.draft_revision, vram_guard=guard)
+        _require_compatible_models(draft, target)
+    except BaseException:
+        del target
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        raise
     # Publish one canonical tokenizer so all API and programmatic consumers use
     # target semantics, including thinking markers unknown to the draft tokenizer.
     draft = draft._replace(tokenizer=target.tokenizer)

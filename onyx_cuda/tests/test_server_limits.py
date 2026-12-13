@@ -199,7 +199,7 @@ def test_disconnecting_full_stream_buffer_closes_producer_and_releases_lock(monk
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("gamma", [0, 2])
-def test_repeated_cuda_requests_keep_live_allocations_stable(gamma):
+def test_repeated_cuda_requests_keep_live_allocations_stable(gamma, gpu_model_selection):
     import gc
     import json
     import re
@@ -207,7 +207,7 @@ def test_repeated_cuda_requests_keep_live_allocations_stable(gamma):
     import torch
     from onyx_cuda.model import load_model_pair
 
-    pair = load_model_pair(include_draft=gamma > 0)
+    pair = load_model_pair(include_draft=gamma > 0, selection=gpu_model_selection)
     schema = {"enum": ["OK"]}
     cases = [
         {"regex": "[0-9]{4}"},

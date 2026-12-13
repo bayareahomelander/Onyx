@@ -43,4 +43,7 @@ locked = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["gpu: requires an NVIDIA CUDA device (real models or CUDA tensors)"]
+markers = [
+    "gpu: requires an NVIDIA CUDA device (real models or CUDA tensors)",
+    "gpu_8b: requires the default 8B model pair (22+ GiB VRAM release gate)",
+]

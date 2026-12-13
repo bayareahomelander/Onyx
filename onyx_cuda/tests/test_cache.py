@@ -69,8 +69,8 @@ def test_cache_state_length_and_invalid_rollback():
 
 
 @pytest.mark.gpu
-def test_draft_and_target_cache_crop_replay_matches_clean_logits():
-    pair = load_model_pair()
+def test_draft_and_target_cache_crop_replay_matches_clean_logits(gpu_model_selection):
+    pair = load_model_pair(selection=gpu_model_selection)
     prompt = format_prompt(
         pair.draft.tokenizer,
         [

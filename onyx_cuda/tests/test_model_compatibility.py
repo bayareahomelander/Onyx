@@ -55,11 +55,12 @@ def test_target_only_loading_never_loads_or_validates_a_draft(monkeypatch):
     calls = []
     target = _loaded_model()
 
-    def load(model_id, *, revision):
+    def load(model_id, *, revision, **_kw):
         assert revision == model_module.MODEL_REVISIONS[model_id]
         calls.append(model_id)
         return target
 
+    monkeypatch.setattr(model_module, "_preflight_pair_vram", lambda *a, **k: None)
     monkeypatch.setattr(model_module, "load_model", load)
     monkeypatch.setattr(
         model_module,
@@ -87,6 +88,7 @@ def test_target_additions_in_unused_draft_slots_and_target_template_are_supporte
 
 def test_pair_uses_target_tokenizer_after_compatibility_check(monkeypatch):
     draft, target = _loaded_model(), _loaded_model(prompt="target")
+    monkeypatch.setattr(model_module, "_preflight_pair_vram", lambda *a, **k: None)
     monkeypatch.setattr(model_module, "load_model", lambda name, **kw:
                         target if name == model_module.TARGET_MODEL_ID else draft)
     checked = []

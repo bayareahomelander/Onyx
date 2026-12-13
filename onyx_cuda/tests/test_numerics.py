@@ -193,13 +193,13 @@ def test_replay_uses_clean_prefix_and_releases_grammar(monkeypatch, constrained)
 
 
 @pytest.mark.gpu
-def test_real_rounding_regressions_match_target_only_with_and_without_profiling():
+def test_real_rounding_regressions_match_target_only_with_and_without_profiling(gpu_model_selection):
     from onyx_cuda.model import load_model_pair
     from onyx_cuda.prompt import format_prompt
     from onyx_cuda.benchmark_corpus import CORPUS
     from onyx_cuda.speculative import generate_speculative
 
-    pair = load_model_pair()
+    pair = load_model_pair(selection=gpu_model_selection)
     replay_count = 0
     for name in ("apology", "comparison"):
         case = next(c for c in CORPUS if c["name"] == name)

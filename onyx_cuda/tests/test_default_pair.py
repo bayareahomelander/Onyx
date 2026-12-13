@@ -1,19 +1,18 @@
-"""GPU regressions for the 8B default, tokenizer extensions, and chunked context."""
+"""GPU regressions for cross-vocab target markers, thinking templates, and chunked prefill."""
 import re
 
 import pytest
 import torch
 
-from onyx_cuda.config import DEFAULT_GAMMA
+from onyx_cuda.config import DEFAULT_DRAFT_MODEL, DEFAULT_GAMMA, resolve_model_selection
 from onyx_cuda.model import load_model, load_model_pair
 from onyx_cuda.prefill import prefill
 from onyx_cuda.prompt import format_prompt
 from onyx_cuda.speculative import generate_speculative
 from onyx_cuda.vocabulary import build_token_byte_vocabulary
 
-pytestmark = pytest.mark.gpu
 
-
+@pytest.mark.gpu
 def test_chunked_prefill_matches_single_forward_and_preserves_all_tokens():
     loaded = load_model()
     ids = loaded.tokenizer.encode('CUDA processes parallel computations. ' * 24)
@@ -26,8 +25,8 @@ def test_chunked_prefill_matches_single_forward_and_preserves_all_tokens():
     torch.testing.assert_close(chunked.logits, whole.logits, rtol=1e-3, atol=5e-2)
 
 
-def test_target_only_marker_ids_and_thinking_preserve_target_oracle():
-    pair = load_model_pair()
+def _assert_target_only_marker_ids_and_thinking(selection=None):
+    pair = load_model_pair(selection=selection)
     assert pair.draft.tokenizer is pair.target.tokenizer
     tokenizer = pair.target.tokenizer
     vocabulary = build_token_byte_vocabulary(tokenizer, pair.target.model.config.vocab_size)
@@ -51,3 +50,15 @@ def test_target_only_marker_ids_and_thinking_preserve_target_oracle():
             signatures.append((result.token_ids.copy(), result.finish_reason))
             del result
         assert signatures[0] == signatures[1]
+
+
+@pytest.mark.gpu
+def test_qwen3_target_only_marker_ids_and_thinking_preserve_target_oracle():
+    selection = resolve_model_selection(target_model="Qwen/Qwen3-0.6B", draft_model=DEFAULT_DRAFT_MODEL)
+    _assert_target_only_marker_ids_and_thinking(selection)
+
+
+@pytest.mark.gpu
+@pytest.mark.gpu_8b
+def test_target_only_marker_ids_and_thinking_preserve_target_oracle():
+    _assert_target_only_marker_ids_and_thinking()

@@ -289,7 +289,7 @@ def test_server_defaults_to_speculation_and_allows_target_only(monkeypatch):
     calls = []
     monkeypatch.delenv("ONYX_SPECULATIVE_GAMMA", raising=False)
     monkeypatch.setattr(
-        server, "_load_configured_engine", lambda gamma, selection: calls.append(gamma) or object()
+        server, "_load_configured_engine", lambda gamma, selection, **kw: calls.append(gamma) or object()
     )
     with TestClient(create_app()) as client:
         assert client.app.state.speculative_gamma == server.GAMMA

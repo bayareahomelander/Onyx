@@ -226,14 +226,14 @@ def test_graph_draft_tracks_eager_draft_with_exact_rollback(record_model_revisio
 
 
 @pytest.mark.gpu
-def test_speculation_with_graph_draft_matches_target_only():
+def test_speculation_with_graph_draft_matches_target_only(gpu_model_selection):
     from onyx_cuda.benchmark_corpus import CORPUS
     from onyx_cuda.model import load_model_pair
     from onyx_cuda.prompt import format_prompt
     from onyx_cuda.speculative import generate_speculative
     from onyx_cuda.vocabulary import get_token_byte_vocabulary
 
-    pair = load_model_pair()
+    pair = load_model_pair(selection=gpu_model_selection)
     configuration = prepare_draft_backend(pair.draft.model, capacity=4096)
     if configuration["active"] != "graph":
         pytest.skip(configuration["reason"])

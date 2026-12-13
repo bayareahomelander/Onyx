@@ -1095,11 +1095,11 @@ def test_generation_errors_are_mapped_and_next_request_succeeds(
 
 
 @pytest.mark.gpu
-def test_real_cuda_two_client_requests_match_direct_generation_without_model_copies():
+def test_real_cuda_two_client_requests_match_direct_generation_without_model_copies(gpu_model_selection):
     from onyx_cuda.model import load_model_pair
     from onyx_cuda.speculative import generate_speculative
 
-    pair = load_model_pair()
+    pair = load_model_pair(selection=gpu_model_selection)
     payload = {
         "messages": [
             {"role": "system", "content": "You are a concise assistant."},
@@ -1141,11 +1141,11 @@ def test_real_cuda_two_client_requests_match_direct_generation_without_model_cop
 
 
 @pytest.mark.gpu
-def test_real_cuda_text_stop_ends_non_streaming_generation_early():
+def test_real_cuda_text_stop_ends_non_streaming_generation_early(gpu_model_selection):
     from onyx_cuda.model import load_model_pair
     from onyx_cuda.speculative import generate_speculative
 
-    pair = load_model_pair()
+    pair = load_model_pair(selection=gpu_model_selection)
     payload = {
         "messages": [
             {"role": "system", "content": "You are a concise assistant."},
@@ -1180,7 +1180,7 @@ def test_real_cuda_text_stop_ends_non_streaming_generation_early():
 
 
 @pytest.mark.gpu
-def test_real_uvicorn_api_phase_gate(monkeypatch):
+def test_real_uvicorn_api_phase_gate(monkeypatch, gpu_model_selection):
     import gc
     import socket
     import time
@@ -1190,7 +1190,7 @@ def test_real_uvicorn_api_phase_gate(monkeypatch):
     from onyx_cuda.model import load_model_pair
     from onyx_cuda.speculative import generate_speculative
 
-    pair = load_model_pair()
+    pair = load_model_pair(selection=gpu_model_selection)
     assert pair.draft is not None
     app = create_app(engine=pair)
     sock = socket.socket()

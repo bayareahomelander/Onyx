@@ -846,8 +846,8 @@ def test_draft_consumes_the_last_accepted_proposal_with_the_current_token():
 
 
 @pytest.mark.gpu
-def test_real_draft_proposal_matches_direct_greedy_prefix():
-    pair = load_model_pair()
+def test_real_draft_proposal_matches_direct_greedy_prefix(gpu_model_selection):
+    pair = load_model_pair(selection=gpu_model_selection)
     prompt = format_prompt(
         pair.draft.tokenizer,
         [
@@ -913,8 +913,8 @@ def test_scripted_target_verification_acceptance_and_cache_lengths(
 
 
 @pytest.mark.gpu
-def test_real_speculation_matches_target_oracle_and_rejects_cleanly():
-    pair = load_model_pair()
+def test_real_speculation_matches_target_oracle_and_rejects_cleanly(gpu_model_selection):
+    pair = load_model_pair(selection=gpu_model_selection)
     prompt = format_prompt(
         pair.draft.tokenizer,
         [
@@ -931,14 +931,21 @@ def test_real_speculation_matches_target_oracle_and_rejects_cleanly():
         target_prefill.past_key_values, target_prefill.logits.device
     )
     target_token = target_prefill.token_id.item()
-    proposal = propose_tokens(
-        pair.draft.model,
-        draft_cache,
-        [target_token],
-        gamma=4,
-        remaining_tokens=4,
-        eos_token_ids=pair.draft.tokenizer.eos_token_id,
-    )
+    start = target_cache.length
+    with torch.inference_mode():
+        expected_next = target_cache.extend(
+            pair.target.model,
+            torch.tensor([[target_token]], device=target_prefill.logits.device),
+        )[:, -1, :].argmax(dim=-1).item()
+    target_cache.crop(start)
+    # Force a rejected multi-token proposal so rollback is exercised for any compatible pair.
+    wrong_token = (expected_next + 1) % pair.target.model.config.vocab_size
+    with torch.inference_mode():
+        draft_cache.extend(
+            pair.draft.model,
+            torch.tensor([[target_token, wrong_token]], device=draft_prefill.logits.device),
+        )
+    proposal = ProposalResult([wrong_token, wrong_token], start, start + 2)
     verified = verify_proposal(
         draft_cache,
         pair.target.model,
@@ -946,7 +953,8 @@ def test_real_speculation_matches_target_oracle_and_rejects_cleanly():
         target_token,
         proposal,
     )
-    assert verified == VerificationResult([5527], 0)
+    assert verified == VerificationResult([expected_next], 0)
+    assert target_cache.length == draft_cache.length == start + 1
 
     replay_token = verified.token_ids[-1]
     max_replay_differences = {}

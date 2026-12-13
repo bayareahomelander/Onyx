@@ -15,7 +15,7 @@ from onyx_cuda._validation_report import (
 from onyx_cuda.model import inspect_model, require_compatible_metadata
 
 
-def estimate_memory(config, context_tokens):
+def estimate_memory(config, context_tokens=DEFAULT_CONTEXT_TOKENS):
     """Instantiate only a meta skeleton: no pretrained weights or device allocations."""
     with torch.device("meta"):
         skeleton = AutoModelForCausalLM.from_config(config, trust_remote_code=False, dtype=torch.float16)

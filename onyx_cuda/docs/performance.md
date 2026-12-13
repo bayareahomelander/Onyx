@@ -99,7 +99,10 @@ and default graph recovery. September 22 checks matched full logits and KV
 caches bitwise through 8192 tokens with graph recovery, and the API completed a
 4096-prompt/4096-output capacity test. If a graph block still exhausts GPU
 memory, that recovery continues with scalar steps and later requests keep the
-graphs. Draft graphs have not yet been validated on a Windows GPU.
+graphs. The CUDA test suite separates general GPU tests—runnable on smaller
+GPUs with `--target-model` / `--draft-model` pytest options—from
+`gpu_8b`-marked release-gate tests targeting the default 8B pair on 22+ GiB
+GPUs. Draft graphs have not yet been validated on a Windows GPU.
 
 ## Reproducing
 

@@ -23,7 +23,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from onyx_cuda.config import (reject_removed_settings, resolve_model_selection,
                               DEFAULT_GAMMA, DEFAULT_CONTEXT_TOKENS, DEFAULT_OUTPUT_TOKENS,
-                              resolve_service_limits)
+                              resolve_service_limits, resolve_vram_guard)
 
 if TYPE_CHECKING:
     from onyx_cuda._rust import CompiledGrammar
@@ -219,10 +219,10 @@ class ChatCompletionChunk(BaseModel):
     onyx_metrics: OnyxMetrics | None = None
 
 
-def _load_configured_engine(gamma: int = GAMMA, selection=None) -> Any:
+def _load_configured_engine(gamma: int = GAMMA, selection=None, *, vram_guard: str | None = None) -> Any:
     from onyx_cuda.model import load_model_pair
 
-    return load_model_pair(include_draft=gamma > 0, selection=selection)
+    return load_model_pair(include_draft=gamma > 0, selection=selection, vram_guard=vram_guard)
 
 
 def _release_cuda_memory() -> None:
@@ -654,6 +654,7 @@ def create_app(
     gamma: int | None = None,
     replay_backend: str | None = None,
     draft_backend: str | None = None,
+    vram_guard: str | None = None,
     target_model: str | None = None,
     target_revision: str | None = None,
     draft_model: str | None = None,
@@ -665,6 +666,7 @@ def create_app(
     from onyx_cuda.draft_backend import resolve_draft_backend
     replay_backend = resolve_replay_backend(replay_backend)
     draft_backend = resolve_draft_backend(draft_backend)
+    vram_guard = resolve_vram_guard(vram_guard)
     if gamma is None:
         try:
             gamma = int(os.environ.get("ONYX_SPECULATIVE_GAMMA", str(GAMMA)))
@@ -694,7 +696,7 @@ def create_app(
                 # would retain GPU weights even after lifespan shutdown.
                 result, loaded = loaded, None
                 return result
-            return _load_configured_engine(gamma, selection)
+            return _load_configured_engine(gamma, selection, vram_guard=vram_guard)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

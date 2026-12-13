@@ -6,19 +6,20 @@ import torch
 
 from onyx_cuda.benchmark_corpus import SMOKE_MAX_TOKENS as MAX_TOKENS, SMOKE_PROMPTS as PROMPTS
 from onyx_cuda.generation import generate_tokens
-from onyx_cuda.model import TARGET_MODEL_ID, load_model
+from onyx_cuda.model import load_model
 from onyx_cuda.prompt import format_prompt
 from onyx_cuda.vocabulary import build_token_byte_vocabulary
 
 
 @pytest.mark.gpu
-def test_target_generation_oracle_constraints_and_memory(record_model_revision):
+def test_target_generation_oracle_constraints_and_memory(gpu_model_selection, record_model_revision):
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
-    loaded = load_model(TARGET_MODEL_ID)
-    record_model_revision(TARGET_MODEL_ID, loaded)
+    target_id = gpu_model_selection.target_model
+    loaded = load_model(target_id, revision=gpu_model_selection.target_revision)
+    record_model_revision(target_id, loaded, expected_revision=gpu_model_selection.target_revision)
     eos_token_id = loaded.tokenizer.eos_token_id
     oracle_token_ids = {}
 

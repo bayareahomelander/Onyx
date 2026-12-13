@@ -161,13 +161,27 @@ Set environment variables in the server's terminal before startup:
 | `ONYX_SPECULATIVE_GAMMA` | `3` | Draft tokens per step; `0` selects target-only generation |
 | `ONYX_DRAFT_BACKEND` | `graph` | `eager` uses the ordinary draft forward |
 | `ONYX_REPLAY_BACKEND` | `auto` | `scalar` disables graph recovery; `graph` requires startup-verified graph recovery; `off` disables numerical recovery (opt-in, trades 1-ULP tie parity for zero replay cost) |
+| `ONYX_VRAM_GUARD` | `on` | Fails fast before loading weights when estimated FP16 weights exceed free CUDA VRAM; set to `off` to bypass |
 | `ONYX_MAX_CONTEXT_TOKENS` | `8192` | Prompt plus requested output tokens |
 | `ONYX_MAX_OUTPUT_TOKENS` | `4096` | Maximum requested output; an omitted budget uses the smallest of 1024, this limit, and the room the prompt leaves |
 | `ONYX_MAX_ACTIVE_REQUESTS` | `8` | Running or queued completions; excess requests receive HTTP 429 |
 | `ONYX_STREAM_BUFFER_CHUNKS` | `64` | Buffered SSE chunks before the producer waits for the reader |
 
 Limits must be positive integers, and the output limit must leave room for a
-prompt. The root endpoint (`GET /`) reports the active limits, models, and
-backends. Validate custom models or larger limits on the target GPU first with
-`python -m pytest --require-cuda` and
-`python -m onyx_cuda.validate_model --output validation/runtime.json`.
+prompt. Before materializing FP16 weights onto `cuda:0`, the model loader
+estimates combined FP16 weight size via a `meta` skeleton and checks it against
+free CUDA VRAM (reclaiming unused PyTorch allocator cache first if needed). If
+weights alone do not fit, startup fails immediately with required vs. free and
+total VRAM and the override settings (`ONYX_TARGET_MODEL`, `ONYX_DRAFT_MODEL`,
+`ONYX_SPECULATIVE_GAMMA=0`, `ONYX_VRAM_GUARD=off`).
+
+The root endpoint (`GET /`) reports the active limits, models, and backends.
+Validate the default 8B setup on a 22+ GiB GPU with
+`python -m pytest --require-cuda` (which enforces both general GPU tests and
+`gpu_8b`-marked default-pair release-gate tests) and
+`python -m onyx_cuda.validate_model --output validation/runtime.json`. On
+smaller GPUs, run the decoupled general GPU suite against a fitting model pair
+with pytest CLI options, for example
+`python -m pytest --require-cuda --target-model Qwen/Qwen2.5-1.5B-Instruct --draft-model Qwen/Qwen2.5-0.5B-Instruct`
+(optional `--target-revision` and `--draft-revision` override pinned snapshots);
+overriding the default pair automatically skips `gpu_8b` release-gate tests.

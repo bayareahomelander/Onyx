@@ -41,6 +41,7 @@ def test_loading_uses_one_pinned_revision_for_config_tokenizer_and_weights(monke
 
     monkeypatch.setattr(loader, "require_cuda", lambda: "cuda:0")
     monkeypatch.setattr(loader, "_validate_tokenizer", lambda *_: None)
+    monkeypatch.setattr(loader, "_check_vram_fit", lambda *a, **k: None)
     monkeypatch.setattr(loader, "_validate_runtime", lambda *_: None)
     monkeypatch.setattr(loader.AutoConfig, "from_pretrained", get_config)
     monkeypatch.setattr(loader.AutoTokenizer, "from_pretrained", get_tokenizer)

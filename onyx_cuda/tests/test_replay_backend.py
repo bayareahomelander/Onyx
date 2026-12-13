@@ -385,9 +385,10 @@ def test_memory_failure_discards_partial_cache_and_keeps_graphs(monkeypatch, wid
 
 
 @pytest.mark.gpu
-def test_graph_recovery_exact_concurrent_streams_and_cleanup(monkeypatch):
+def test_graph_recovery_exact_concurrent_streams_and_cleanup(monkeypatch, gpu_model_selection):
     from concurrent.futures import ThreadPoolExecutor
-    from transformers.models.qwen3 import modeling_qwen3 as qwen
+    from transformers.models.qwen2 import modeling_qwen2 as qwen2
+    from transformers.models.qwen3 import modeling_qwen3 as qwen3
     from onyx_cuda.model import load_model_pair
     from onyx_cuda.cache import CacheState, snapshot_cache
     from onyx_cuda.prefill import prefill
@@ -395,9 +396,10 @@ def test_graph_recovery_exact_concurrent_streams_and_cleanup(monkeypatch):
     from onyx_cuda.speculative import generate_speculative, generate_speculative_events
     from onyx_cuda.benchmark_corpus import CORPUS
 
-    pair = load_model_pair()
+    pair = load_model_pair(selection=gpu_model_selection)
     original_forward = pair.target.model.forward
-    attention = qwen.ALL_ATTENTION_FUNCTIONS["sdpa"]
+    qwen2_attention = qwen2.ALL_ATTENTION_FUNCTIONS["sdpa"]
+    qwen3_attention = qwen3.ALL_ATTENTION_FUNCTIONS["sdpa"]
     configuration = prepare_replay_backend(pair.target.model)
     if configuration["active"] != "graph":
         pytest.skip(configuration["reason"])
@@ -460,7 +462,8 @@ def test_graph_recovery_exact_concurrent_streams_and_cleanup(monkeypatch):
             events.close()
             del events, result, oracle
         assert pair.target.model.forward == original_forward
-        assert qwen.ALL_ATTENTION_FUNCTIONS["sdpa"] is attention
+        assert qwen2.ALL_ATTENTION_FUNCTIONS["sdpa"] is qwen2_attention
+        assert qwen3.ALL_ATTENTION_FUNCTIONS["sdpa"] is qwen3_attention
         from onyx_cuda.replay_backend import GraphReplayBackend
         original_call = GraphReplayBackend.__call__
         def exhaust_after_forward(self, **kwargs):
@@ -474,14 +477,14 @@ def test_graph_recovery_exact_concurrent_streams_and_cleanup(monkeypatch):
             assert backend.extend(cache, initial.token_id.reshape(1, 1).expand(1, 8)) is None
         assert cache.length == length
         assert all(layer.keys.shape[-2] == length for layer in cache.past_key_values.layers)
-        assert not backend.closed and backend._graphs
+        assert not backend.closed and (backend._graphs or backend._stage_bundles)
         # The retained graphs still serve the next recovery.
         assert backend.extend(cache, initial.token_id.reshape(1, 1).expand(1, 8)) is not None
         assert cache.length == length + 8
         del cache, initial
     finally:
         close_replay_backend(pair.target.model)
-    assert backend.closed and not backend._graphs
+    assert backend.closed and not backend._graphs and not backend._stage_bundles
     close_replay_backend(pair.target.model)
     from onyx_cuda.replay_backend import GraphReplayBackend
     original_build = GraphReplayBackend._build
