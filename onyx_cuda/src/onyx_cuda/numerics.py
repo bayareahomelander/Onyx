@@ -75,7 +75,8 @@ class GreedyCheckpoint:
         self.skipped_proposal_tokens = 0
         self.chunked_history_tokens = 0
         self.graph_replay_fallbacks = 0
-        self.replay_backend = getattr(model, "_onyx_replay_backend", None)
+        self.disabled = bool(getattr(model, "_onyx_replay_disabled", False))
+        self.replay_backend = None if self.disabled else getattr(model, "_onyx_replay_backend", None)
 
     def _start(self):
         if not self.measure:
@@ -94,6 +95,8 @@ class GreedyCheckpoint:
 
     def seed(self, cache, logits):
         """Preserve the already computed clean prompt before any speculation."""
+        if self.disabled:
+            return
         started = self._start()
         self.cache = snapshot_cache(cache)
         self.logits = logits.clone()
@@ -106,6 +109,8 @@ class GreedyCheckpoint:
         # A one-token step is scalar decoding and keeps the target canonical.
         # With fixed gamma it happens only for the final token, so no batched
         # forward follows it and the checkpoint never needs to adopt its KV.
+        if self.disabled:
+            return
         if batch.shape[1] > 1:
             self.target_is_canonical = False
 
@@ -144,14 +149,22 @@ class GreedyCheckpoint:
                 if self._select() != token:
                     raise RuntimeError("Greedy numerical replay found a noncanonical emitted prefix")
                 remaining = len(generated) - 1 - consumed
-                width = 8 if remaining >= 8 else min(3, remaining)
+                widths = getattr(self.replay_backend, "widths", (2, 3, 8))
+                width = max((w for w in widths if w <= remaining), default=1)
                 if self.constraint is None and self.replay_backend is not None and width > 1:
                     # Commit only a checked chunk. A numerical mismatch leaves
                     # the clean checkpoint intact for the original scalar path.
                     trial = snapshot_cache(self.cache)
                     ids = torch.tensor([generated[consumed:consumed + width]], device=batch.device)
-                    chunk = self.replay_backend.extend(trial, ids)
-                    if chunk is not None and chunk.argmax(-1).flatten().tolist() == generated[consumed + 1:consumed + width + 1]:
+                    expected = generated[consumed + 1:consumed + width + 1]
+                    if getattr(self.replay_backend, "supports_expected_tokens", False):
+                        chunk = self.replay_backend.extend(
+                            trial, ids, expected_tokens=expected,
+                            exact_last=(consumed + width == len(generated) - 1),
+                        )
+                    else:
+                        chunk = self.replay_backend.extend(trial, ids)
+                    if chunk is not None and chunk.argmax(-1).flatten().tolist() == expected:
                         self.cache = trial
                         self.logits = chunk[:, -1, :].clone()
                         self.replayed_tokens += width

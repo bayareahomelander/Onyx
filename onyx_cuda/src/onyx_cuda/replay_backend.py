@@ -1,108 +1,202 @@
-"""Model-owned exact-block recovery for the validated Qwen3 runtime.
+"""Model-owned exact-block numerical recovery for Qwen2 and Qwen3 CUDA targets.
 
-The default (auto) enables it only on the qualified Linux RTX 2080 Ti setup;
-graph opts in on any capability 7.5 GPU, and scalar disables it.
-Ordinary model forwards are never patched. Graph buffers are serialized across
-callers/streams; output and cache state remain owned by each generation.
+Supported modes (ONYX_REPLAY_BACKEND):
+- auto (default): enables CUDA-graph block recovery on any supported FP16 CUDA
+  Qwen2/Qwen3 target after verifying bitwise equality against scalar 1-token
+  decoding at startup; falls back to scalar recovery on OOM or verification
+  mismatch.
+- graph: requires graph recovery and fails startup if unavailable or unverified.
+- scalar: disables graph recovery while keeping exact scalar recovery.
+- off: explicit opt-in that disables canonical numerical recovery altogether
+  (trades strict 1-ULP FP16 tie parity with target-only for zero replay cost).
+
+At startup, GraphReplayBackend probes each distinct linear shape on the live
+GPU: where tiled bmm matches scalar F.linear bitwise (e.g. Turing sm_75), it
+uses the fast tiled-bmm graph strategy; otherwise (e.g. Ada sm_89) it falls
+back to exact M=1 per-layer stage graphs. Ordinary model forwards are never
+patched. Graph buffers are serialized across callers/streams; output and cache
+state remain owned by each generation.
 """
 
 import os
-import sys
 import threading
 import time
 import weakref
 from types import SimpleNamespace
 
 import torch
-import transformers
+import torch.nn.functional as F
 from transformers.cache_utils import DynamicCache, DynamicLayer
-from transformers.models.qwen3 import modeling_qwen3 as qwen
-from transformers.integrations.sdpa_attention import sdpa_attention_forward
+from transformers.integrations.sdpa_attention import sdpa_attention_forward, use_gqa_in_sdpa
+from transformers.models.qwen2 import modeling_qwen2 as qwen2
+from transformers.models.qwen3 import modeling_qwen3 as qwen3
 
 from onyx_cuda.cache import CacheState, snapshot_cache
-from onyx_cuda.revisions import MODEL_REVISIONS
+from onyx_cuda.prefill import prefill
 
 _lifecycle_lock = threading.RLock()
 _REPLAY_WIDTHS = (2, 3, 8)
-# Bitwise qualification ran on an RTX 2080 Ti (68 SMs); cuBLAS kernel choice
-# can depend on the SM count, so auto does not extend to other Turing GPUs.
-_VALIDATED_SM_COUNT = 68
+_STAGE_REPLAY_WIDTHS = (2, 3, 8, 16)
 # A graph block holds one extra full KV copy while its trial cache is checked.
-# With the draft graphs also resident, longer contexts exhaust the 22 GiB GPU,
-# so they use scalar recovery. Sept 27 probes fit 6.6k tokens and failed at 7.2k.
+# With draft graphs also resident, longer contexts can exhaust VRAM on 22 GiB
+# GPUs, so contexts beyond this bound fall back to scalar recovery.
 _MAX_GRAPH_CONTEXT = 6144
+# Conservative margin (in multiples of FP16 eps * max_abs) for trusting batched
+# lm_head argmax during history verification; positions inside this margin are
+# recomputed with exact M=1 scalar lm_head.
+_LM_HEAD_SAFE_MARGIN_SCALE = 8.0
+
+
+class _BitwiseVerificationError(RuntimeError):
+    """Raised when captured replay graphs do not match scalar decoding bitwise."""
 
 
 def resolve_replay_backend(value=None):
     value = value if value is not None else os.environ.get("ONYX_REPLAY_BACKEND", "auto")
-    if value not in ("auto", "scalar", "graph"):
-        raise ValueError("ONYX_REPLAY_BACKEND must be auto, scalar or graph")
+    if value not in ("auto", "scalar", "graph", "off"):
+        raise ValueError("ONYX_REPLAY_BACKEND must be auto, scalar, graph, or off")
     return value
 
 
+def _model_family(model):
+    if type(model) is qwen3.Qwen3ForCausalLM:
+        return "qwen3"
+    if type(model) is qwen2.Qwen2ForCausalLM:
+        return "qwen2"
+    return None
+
+
 def _unsupported_reason(model):
-    if type(model) is not qwen.Qwen3ForCausalLM:
-        return "requires the pinned Qwen3-8B target"
+    family = _model_family(model)
+    if family is None:
+        return "requires a Qwen2 or Qwen3 causal LM target"
     config = model.config
-    if (getattr(model, "_onyx_model_id", None) != "Qwen/Qwen3-8B"
-            or getattr(config, "_commit_hash", None) != MODEL_REVISIONS["Qwen/Qwen3-8B"]):
-        return "requires the pinned Qwen3-8B target"
-    if torch.__version__.split("+")[0] != "2.6.0" or transformers.__version__ != "4.57.6":
-        return "requires PyTorch 2.6.0 and Transformers 4.57.6"
-    if (model.training or config._attn_implementation != "sdpa"
-            or model.model.has_sliding_layers or config.rope_scaling is not None):
-        return "requires evaluation mode, full SDPA attention, and default rotary embeddings"
+    if model.training or getattr(config, "_attn_implementation", None) != "sdpa":
+        return "requires evaluation mode and full SDPA attention"
+    if getattr(config, "rope_scaling", None) is not None:
+        return "requires default rotary embeddings"
+    if family == "qwen3":
+        if getattr(model.model, "has_sliding_layers", False):
+            return "requires full attention without sliding-window layers"
+    else:
+        if (getattr(config, "use_sliding_window", False)
+                or any(kind != "full_attention" for kind in getattr(config, "layer_types", None) or ())):
+            return "requires full attention without sliding-window layers"
     parameters = list(model.parameters())
+    if not parameters:
+        return "requires one CUDA device with FP16 weights"
     device = parameters[0].device
     if device.type != "cuda" or any(p.device != device or p.dtype != torch.float16 for p in parameters):
         return "requires one CUDA device with FP16 weights"
-    if torch.cuda.get_device_capability(device) != (7, 5):
-        return "graph recovery is validated only on CUDA capability 7.5"
     return None
 
 
 def _auto_unsupported_reason(model):
-    reason = _unsupported_reason(model)
-    if reason:
-        return reason
-    if not sys.platform.startswith("linux"):
-        return "automatic graph recovery is validated only on Linux"
-    device = next(model.parameters()).device
-    if torch.cuda.get_device_properties(device).multi_processor_count != _VALIDATED_SM_COUNT:
-        return "automatic graph recovery is validated only on the RTX 2080 Ti"
-    return None
+    return _unsupported_reason(model)
 
 
-def _tiled_linear(inputs, weight, output):
+def _tiled_linear(inputs, weight, output, bias=None):
     width, _ = inputs.shape
     size = weight.shape[0]
     for start in range(0, size, 256):
         end = min(start + 256, size)
-        torch.bmm(inputs[:, None, :], weight[start:end].T[None].expand(width, -1, -1),
-                  out=output[:, None, start:end])
+        w = weight[start:end].T[None].expand(width, -1, -1)
+        if bias is None:
+            torch.bmm(inputs[:, None, :], w, out=output[:, None, start:end])
+        else:
+            b = bias[start:end][None, None, :].expand(width, 1, -1)
+            torch.baddbmm(b, inputs[:, None, :], w, out=output[:, None, start:end])
     return output
 
 
+def _loop_exact_linear(inputs, weight, bias, output):
+    width = inputs.shape[0]
+    w_t = weight.t()
+    if bias is None:
+        for i in range(width):
+            torch.mm(inputs[i:i + 1], w_t, out=output[i:i + 1])
+    else:
+        for i in range(width):
+            torch.addmm(bias, inputs[i:i + 1], w_t, out=output[i:i + 1])
+    return output
+
+
+def _probe_bmm_exact(model, device):
+    """Return True iff tiled bmm/baddbmm matches scalar F.linear bitwise on every linear shape."""
+    seen = set()
+    candidates = []
+    layers = getattr(getattr(model, "model", None), "layers", ())
+    if layers:
+        for module in layers[0].modules():
+            if type(module) is torch.nn.Linear:
+                key = (module.weight.shape, module.bias is not None)
+                if key not in seen:
+                    seen.add(key)
+                    candidates.append(module)
+    if type(getattr(model, "lm_head", None)) is torch.nn.Linear:
+        key = (model.lm_head.weight.shape, model.lm_head.bias is not None)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(model.lm_head)
+    if not candidates:
+        return False
+
+    generator = torch.Generator(device=device)
+    generator.manual_seed(0)
+    with torch.inference_mode():
+        for module in candidates:
+            out_features, in_features = module.weight.shape
+            for width in _REPLAY_WIDTHS:
+                for scale in (1.0, 3.5):
+                    x = torch.randn((width, in_features), generator=generator, device=device, dtype=torch.float16) * scale
+                    ref = torch.cat([module(x[i:i + 1].unsqueeze(0)) for i in range(width)], dim=1).squeeze(0)
+                    out = torch.empty((width, out_features), device=device, dtype=torch.float16)
+                    _tiled_linear(x, module.weight, out, module.bias)
+                    if not torch.equal(out, ref):
+                        return False
+    return True
+
+
+def _norm_per_token(module, inputs):
+    return torch.cat([module(inputs[:, i:i + 1].contiguous()) for i in range(inputs.shape[1])], dim=1)
+
+
 class GraphReplayBackend:
-    def __init__(self, model):
+    supports_expected_tokens = True
+
+    def __init__(self, model, *, verify=True):
         self._model = weakref.ref(model)
+        self._family = _model_family(model)
         self.device = next(model.parameters()).device
         self._lock = threading.RLock()
         self._graphs = {}
+        self._stage_bundles = {}
         self._event = None
         self.closed = False
         started = time.perf_counter()
         try:
             with torch.cuda.device(self.device), torch.inference_mode():
-                for module in model.modules():
-                    if type(module) is torch.nn.Linear:
-                        for width in _REPLAY_WIDTHS:
-                            self._build(module, width)
+                if _probe_bmm_exact(model, self.device):
+                    self.strategy = "bmm"
+                    self.widths = _REPLAY_WIDTHS
+                    self._build_all_bmm(model)
+                else:
+                    self.strategy = "stage"
+                    self.widths = _STAGE_REPLAY_WIDTHS
+                    self._build_all_stage(model)
                 torch.cuda.synchronize(self.device)
+            if verify:
+                self._verify_bitwise(model)
         except BaseException:
             self.close()
             raise
         self.setup_seconds = time.perf_counter() - started
+
+    def _build_all_bmm(self, model):
+        for module in model.modules():
+            if type(module) is torch.nn.Linear:
+                for width in self.widths:
+                    self._build(module, width)
 
     def _build(self, module, width):
         inputs = torch.zeros((width, module.weight.shape[1]), device=self.device, dtype=torch.float16)
@@ -114,13 +208,152 @@ class GraphReplayBackend:
         stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(stream):
             for _ in range(3):
-                _tiled_linear(inputs, module.weight, output)
+                _tiled_linear(inputs, module.weight, output, module.bias)
         torch.cuda.current_stream(self.device).wait_stream(stream)
         torch.cuda.synchronize(self.device)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            _tiled_linear(inputs, module.weight, output)
+            _tiled_linear(inputs, module.weight, output, module.bias)
         self._graphs[id(module), width] = inputs, output, graph
+
+    def _build_all_stage(self, model):
+        for width in self.widths:
+            self._stage_bundles[width] = self._build_stage_width(model, width)
+
+    def _build_stage_width(self, model, width):
+        config = model.config
+        layers = model.model.layers
+        attn0 = layers[0].self_attn
+        hidden_size = config.hidden_size
+        num_heads = config.num_attention_heads
+        kv_heads = config.num_key_value_heads
+        head_dim = getattr(attn0, "head_dim", hidden_size // num_heads)
+        inter = config.intermediate_size
+        is_qwen3 = self._family == "qwen3"
+        rotary_fn = qwen3.apply_rotary_pos_emb if is_qwen3 else qwen2.apply_rotary_pos_emb
+
+        # Shared static buffers across all layers for this width (serialized by self._lock).
+        h_in = torch.zeros((1, width, hidden_size), device=self.device, dtype=torch.float16)
+        cos_in = torch.zeros((1, width, head_dim), device=self.device, dtype=torch.float16)
+        sin_in = torch.zeros((1, width, head_dim), device=self.device, dtype=torch.float16)
+        att_in = torch.zeros((1, width, num_heads * head_dim), device=self.device, dtype=torch.float16)
+        q_out = torch.empty((1, num_heads, width, head_dim), device=self.device, dtype=torch.float16)
+        k_out = torch.empty((1, kv_heads, width, head_dim), device=self.device, dtype=torch.float16)
+        v_out = torch.empty((1, kv_heads, width, head_dim), device=self.device, dtype=torch.float16)
+        h_out = torch.empty((1, width, hidden_size), device=self.device, dtype=torch.float16)
+        normed_final = torch.empty((width, hidden_size), device=self.device, dtype=torch.float16)
+        logits_out = torch.empty((width, config.vocab_size), device=self.device, dtype=torch.float16)
+
+        q_buf = torch.empty((width, num_heads * head_dim), device=self.device, dtype=torch.float16)
+        k_buf = torch.empty((width, kv_heads * head_dim), device=self.device, dtype=torch.float16)
+        v_buf = torch.empty((width, kv_heads * head_dim), device=self.device, dtype=torch.float16)
+        o_buf = torch.empty((width, hidden_size), device=self.device, dtype=torch.float16)
+        gate_buf = torch.empty((width, inter), device=self.device, dtype=torch.float16)
+        up_buf = torch.empty((width, inter), device=self.device, dtype=torch.float16)
+        down_buf = torch.empty((width, hidden_size), device=self.device, dtype=torch.float16)
+
+        def run_qkv(layer):
+            normed = _norm_per_token(layer.input_layernorm, h_in).reshape(width, hidden_size)
+            attn = layer.self_attn
+            _loop_exact_linear(normed, attn.q_proj.weight, attn.q_proj.bias, q_buf)
+            _loop_exact_linear(normed, attn.k_proj.weight, attn.k_proj.bias, k_buf)
+            _loop_exact_linear(normed, attn.v_proj.weight, attn.v_proj.bias, v_buf)
+            q = q_buf.view(1, width, num_heads, head_dim)
+            k = k_buf.view(1, width, kv_heads, head_dim)
+            if is_qwen3:
+                q = _norm_per_token(attn.q_norm, q)
+                k = _norm_per_token(attn.k_norm, k)
+            q, k = rotary_fn(q.transpose(1, 2), k.transpose(1, 2), cos_in, sin_in)
+            q_out.copy_(q)
+            k_out.copy_(k)
+            v_out.copy_(v_buf.view(1, width, kv_heads, head_dim).transpose(1, 2))
+
+        def run_omlp(layer):
+            attn = layer.self_attn
+            mlp = layer.mlp
+            _loop_exact_linear(att_in.reshape(width, -1), attn.o_proj.weight, attn.o_proj.bias, o_buf)
+            h = h_in + o_buf.unsqueeze(0)
+            normed = _norm_per_token(layer.post_attention_layernorm, h).reshape(width, hidden_size)
+            _loop_exact_linear(normed, mlp.gate_proj.weight, mlp.gate_proj.bias, gate_buf)
+            _loop_exact_linear(normed, mlp.up_proj.weight, mlp.up_proj.bias, up_buf)
+            act = mlp.act_fn(gate_buf) * up_buf
+            _loop_exact_linear(act, mlp.down_proj.weight, mlp.down_proj.bias, down_buf)
+            torch.add(h, down_buf.unsqueeze(0), out=h_out)
+
+        def run_head_batched():
+            normed_final.copy_(_norm_per_token(model.model.norm, h_in).reshape(width, hidden_size))
+            if model.lm_head.bias is None:
+                torch.mm(normed_final, model.lm_head.weight.t(), out=logits_out)
+            else:
+                torch.addmm(model.lm_head.bias, normed_final, model.lm_head.weight.t(), out=logits_out)
+
+        stream = torch.cuda.Stream(device=self.device)
+        stream.wait_stream(torch.cuda.current_stream(self.device))
+        with torch.cuda.stream(stream):
+            for _ in range(2):
+                run_qkv(layers[0])
+                run_omlp(layers[0])
+                run_head_batched()
+        torch.cuda.current_stream(self.device).wait_stream(stream)
+        torch.cuda.synchronize(self.device)
+
+        pool = None
+        layer_graphs = []
+        for layer in layers:
+            g_qkv = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_qkv, pool=pool):
+                run_qkv(layer)
+            pool = g_qkv.pool()
+            g_omlp = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g_omlp, pool=pool):
+                run_omlp(layer)
+            layer_graphs.append((g_qkv, g_omlp))
+        g_head = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_head, pool=pool):
+            run_head_batched()
+
+        return {
+            "h_in": h_in, "cos_in": cos_in, "sin_in": sin_in, "att_in": att_in,
+            "q_out": q_out, "k_out": k_out, "v_out": v_out, "h_out": h_out,
+            "normed_final": normed_final, "logits_out": logits_out,
+            "scratch": (q_buf, k_buf, v_buf, o_buf, gate_buf, up_buf, down_buf),
+            "layer_graphs": layer_graphs, "g_head": g_head,
+        }
+
+    def _verify_bitwise(self, model):
+        """Confirm captured replay matches scalar 1-token decoding bitwise on logits and KV."""
+        vocab = max(int(getattr(model.config, "vocab_size", 4)), 1)
+        prompt = [i % vocab for i in range(1, 5)]
+        probe_width = max(w for w in self.widths if w <= 8)
+        with torch.cuda.device(self.device), torch.inference_mode():
+            initial = prefill(model, prompt)
+            seed = CacheState.from_prefill(initial.past_key_values, self.device)
+            scalar = snapshot_cache(seed)
+            token = initial.token_id.item()
+            inputs, rows = [], []
+            for _ in range(probe_width):
+                inputs.append(token)
+                row = scalar.extend(model, torch.tensor([[token]], device=self.device))
+                rows.append(row)
+                token = row[:, -1].argmax(-1).item()
+            expected_logits = torch.cat(rows, dim=1)
+            trial = snapshot_cache(seed)
+            actual_logits = self.extend(trial, torch.tensor([inputs], device=self.device))
+            ok = (
+                actual_logits is not None
+                and torch.equal(actual_logits, expected_logits)
+                and torch.equal(trial.attention_mask, scalar.attention_mask)
+                and torch.equal(trial.cache_position, scalar.cache_position)
+                and all(
+                    torch.equal(a.keys, b.keys) and torch.equal(a.values, b.values)
+                    for a, b in zip(trial.past_key_values.layers, scalar.past_key_values.layers)
+                )
+            )
+            del initial, seed, scalar, trial, rows, expected_logits, actual_logits
+            if not ok:
+                raise _BitwiseVerificationError(
+                    "graph replay did not match scalar decoding bitwise on this GPU"
+                )
 
     def _linear(self, module, inputs):
         width = inputs.shape[1]
@@ -131,22 +364,22 @@ class GraphReplayBackend:
 
     @staticmethod
     def _norm(module, inputs):
-        return torch.cat([module(inputs[:, i:i + 1].contiguous())
-                          for i in range(inputs.shape[1])], dim=1)
+        return _norm_per_token(module, inputs)
 
     def supports(self, cache, ids):
         model = self._model()
+        widths = getattr(self, "widths", _REPLAY_WIDTHS)
         return (not self.closed and model is not None and not model.training
                 and type(cache) is CacheState and type(cache.past_key_values) is DynamicCache
                 and not cache.past_key_values.offloading
                 and all(type(layer) is DynamicLayer for layer in cache.past_key_values.layers)
-                and ids.ndim == 2 and ids.shape[0] == 1 and ids.shape[1] in _REPLAY_WIDTHS
+                and ids.ndim == 2 and ids.shape[0] == 1 and ids.shape[1] in widths
                 and ids.device == self.device and ids.dtype == torch.long
                 and cache.length + ids.shape[1] <= _MAX_GRAPH_CONTEXT
                 and cache.attention_mask.shape == (1, cache.length)
                 and bool(torch.all(cache.attention_mask == 1).item()))
 
-    def extend(self, cache, ids):
+    def extend(self, cache, ids, *, expected_tokens=None, exact_last=False):
         """Return None for scalar fallback, without changing an unsupported cache."""
         with self._lock, torch.cuda.device(self.device), torch.inference_mode():
             if not self.supports(cache, ids):
@@ -155,12 +388,16 @@ class GraphReplayBackend:
                 torch.cuda.current_stream(self.device).wait_event(self._event)
             trial = snapshot_cache(cache)
             exhausted = False
+            self._active_expected_tokens = expected_tokens
+            self._active_exact_last = exact_last
             try:
                 result = trial.extend(self, ids)
             except torch.OutOfMemoryError:
                 exhausted = True
                 result = None
             finally:
+                self._active_expected_tokens = None
+                self._active_exact_last = False
                 self._event = torch.cuda.Event()
                 self._event.record(torch.cuda.current_stream(self.device))
             if exhausted:
@@ -175,8 +412,10 @@ class GraphReplayBackend:
             cache.cache_position = trial.cache_position
             return result
 
-    def __call__(self, *, input_ids, past_key_values, cache_position, **kwargs):
+    def _call_bmm(self, *, input_ids, past_key_values, cache_position):
         model = self._model()
+        is_qwen3 = self._family == "qwen3"
+        rotary_fn = qwen3.apply_rotary_pos_emb if is_qwen3 else qwen2.apply_rotary_pos_emb
         hidden = model.model.embed_tokens(input_ids)
         cos, sin = model.model.rotary_emb(hidden, cache_position.unsqueeze(0))
         width = input_ids.shape[1]
@@ -185,10 +424,15 @@ class GraphReplayBackend:
             normalized = self._norm(layer.input_layernorm, hidden)
             attention = layer.self_attn
             shape = (1, width, -1, attention.head_dim)
-            query = self._norm(attention.q_norm, self._linear(attention.q_proj, normalized).view(shape)).transpose(1, 2)
-            key = self._norm(attention.k_norm, self._linear(attention.k_proj, normalized).view(shape)).transpose(1, 2)
+            q = self._linear(attention.q_proj, normalized).view(shape)
+            k = self._linear(attention.k_proj, normalized).view(shape)
+            if is_qwen3:
+                q = self._norm(attention.q_norm, q)
+                k = self._norm(attention.k_norm, k)
+            query = q.transpose(1, 2)
+            key = k.transpose(1, 2)
             value = self._linear(attention.v_proj, normalized).view(shape).transpose(1, 2)
-            query, key = qwen.apply_rotary_pos_emb(query, key, cos, sin)
+            query, key = rotary_fn(query, key, cos, sin)
             key, value = past_key_values.update(key, value, attention.layer_idx,
                 {"sin": sin, "cos": cos, "cache_position": cache_position})
             rows = []
@@ -208,6 +452,89 @@ class GraphReplayBackend:
         logits = self._linear(model.lm_head, self._norm(model.model.norm, hidden))
         return SimpleNamespace(logits=logits, past_key_values=past_key_values)
 
+    def _call_stage(self, *, input_ids, past_key_values, cache_position):
+        model = self._model()
+        width = input_ids.shape[1]
+        bundle = self._stage_bundles[width]
+        repeat_kv_fn = qwen3.repeat_kv if self._family == "qwen3" else qwen2.repeat_kv
+
+        hidden = model.model.embed_tokens(input_ids)
+        cos, sin = model.model.rotary_emb(hidden, cache_position.unsqueeze(0))
+        bundle["h_in"].copy_(hidden)
+        bundle["cos_in"].copy_(cos)
+        bundle["sin_in"].copy_(sin)
+
+        q_out, k_out, v_out = bundle["q_out"], bundle["k_out"], bundle["v_out"]
+        att_in, h_in, h_out = bundle["att_in"], bundle["h_in"], bundle["h_out"]
+        for layer, (g_qkv, g_omlp) in zip(model.model.layers, bundle["layer_graphs"]):
+            attention = layer.self_attn
+            g_qkv.replay()
+            key, value = past_key_values.update(
+                k_out.clone(), v_out.clone(), attention.layer_idx,
+                {"sin": sin, "cos": cos, "cache_position": cache_position},
+            )
+            if use_gqa_in_sdpa(None, key):
+                rk, rv, sdpa_kwargs = key, value, {"enable_gqa": True}
+            else:
+                rk = repeat_kv_fn(key, attention.num_key_value_groups)
+                rv = repeat_kv_fn(value, attention.num_key_value_groups)
+                sdpa_kwargs = {}
+            total_len = key.shape[2]
+            rows = []
+            for i in range(width):
+                end = total_len - width + i + 1
+                row = F.scaled_dot_product_attention(
+                    q_out[:, :, i:i + 1].contiguous(),
+                    rk[:, :, :end].contiguous(),
+                    rv[:, :, :end].contiguous(),
+                    scale=attention.scaling,
+                    **sdpa_kwargs,
+                ).transpose(1, 2)
+                rows.append(row)
+            att_in.copy_(torch.cat(rows, 1).reshape(1, width, -1))
+            g_omlp.replay()
+            h_in.copy_(h_out)
+
+        expected = getattr(self, "_active_expected_tokens", None)
+        exact_last = getattr(self, "_active_exact_last", False)
+        normed_final = bundle["normed_final"]
+        if expected is None:
+            # Direct callers expect bitwise-exact logits for every position.
+            normed_final.copy_(_norm_per_token(model.model.norm, h_in).reshape(width, -1))
+            logits = torch.empty((width, model.config.vocab_size), device=self.device, dtype=torch.float16)
+            _loop_exact_linear(normed_final, model.lm_head.weight, model.lm_head.bias, logits)
+            return SimpleNamespace(logits=logits.unsqueeze(0), past_key_values=past_key_values)
+
+        # History replay: lm_head does not affect KV state. Run fast batched lm_head
+        # first, then recompute exact M=1 lm_head for any ambiguous, mismatched, or
+        # final-when-requested position.
+        bundle["g_head"].replay()
+        logits = bundle["logits_out"].clone()
+        top2 = logits.topk(2, dim=-1)
+        vals = top2.values.float()
+        argmax = top2.indices[:, 0].tolist()
+        safe_margin = _LM_HEAD_SAFE_MARGIN_SCALE * torch.finfo(logits.dtype).eps * vals.abs().amax(-1).clamp_min(1)
+        gaps = vals[:, 0] - vals[:, 1]
+        needs_exact = (gaps <= safe_margin).tolist()
+        if exact_last:
+            needs_exact[-1] = True
+        w_t = model.lm_head.weight.t()
+        bias = model.lm_head.bias
+        for i in range(width):
+            if needs_exact[i] or argmax[i] != expected[i]:
+                if bias is None:
+                    torch.mm(normed_final[i:i + 1], w_t, out=logits[i:i + 1])
+                else:
+                    torch.addmm(bias, normed_final[i:i + 1], w_t, out=logits[i:i + 1])
+        return SimpleNamespace(logits=logits.unsqueeze(0), past_key_values=past_key_values)
+
+    def __call__(self, *, input_ids, past_key_values, cache_position, **kwargs):
+        if getattr(self, "strategy", "bmm") == "stage":
+            return self._call_stage(input_ids=input_ids, past_key_values=past_key_values,
+                                    cache_position=cache_position)
+        return self._call_bmm(input_ids=input_ids, past_key_values=past_key_values,
+                              cache_position=cache_position)
+
     def close(self):
         with self._lock:
             if self.closed:
@@ -216,6 +543,7 @@ class GraphReplayBackend:
             if self._event is not None:
                 self._event.synchronize()
             self._graphs.clear()
+            self._stage_bundles.clear()
             self._event = None
 
 
@@ -225,6 +553,8 @@ def close_replay_backend(model):
         if backend is not None:
             backend.close()
             delattr(model, "_onyx_replay_backend")
+        if hasattr(model, "_onyx_replay_disabled"):
+            delattr(model, "_onyx_replay_disabled")
 
 
 def replay_backend_status(model, configuration):
@@ -232,6 +562,9 @@ def replay_backend_status(model, configuration):
     if configuration["active"] == "graph" and (backend is None or backend.closed):
         return {**configuration, "active": "scalar",
                 "reason": "graph backend was closed"}
+    if configuration["active"] == "off" and model is not None and not getattr(model, "_onyx_replay_disabled", False):
+        return {**configuration, "active": "scalar",
+                "reason": "recovery disable flag was cleared"}
     return dict(configuration)
 
 
@@ -247,6 +580,13 @@ def prepare_replay_backend(model, mode="graph"):
 
 def _prepare(model, mode):
     existing = getattr(model, "_onyx_replay_backend", None)
+    if mode == "off":
+        close_replay_backend(model)
+        if model is not None:
+            model._onyx_replay_disabled = True
+        return {"requested": mode, "active": "off", "setup_seconds": 0.0}
+    if hasattr(model, "_onyx_replay_disabled"):
+        delattr(model, "_onyx_replay_disabled")
     if mode == "scalar":
         close_replay_backend(model)
         return {"requested": mode, "active": "scalar", "setup_seconds": 0.0}
@@ -265,5 +605,17 @@ def _prepare(model, mode):
             torch.cuda.empty_cache()
             return {"requested": mode, "active": "scalar", "setup_seconds": 0.0,
                     "reason": "CUDA memory exhausted while preparing graph recovery"}
+        except _BitwiseVerificationError as error:
+            if mode != "auto":
+                raise RuntimeError(str(error)) from error
+            close_replay_backend(model)
+            torch.cuda.empty_cache()
+            return {"requested": mode, "active": "scalar", "setup_seconds": 0.0,
+                    "reason": str(error)}
         model._onyx_replay_backend = existing
-    return {"requested": mode, "active": "graph", "setup_seconds": existing.setup_seconds}
+    return {
+        "requested": mode,
+        "active": "graph",
+        "strategy": getattr(existing, "strategy", "bmm"),
+        "setup_seconds": existing.setup_seconds,
+    }

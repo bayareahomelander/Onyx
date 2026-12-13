@@ -45,8 +45,15 @@ def select_modes(replay_configuration, gammas=(DEFAULT_GAMMA,)):
     return modes
 
 
-def use_replay_backend(model, backend):
+def use_replay_backend(model, backend, *, disable_recovery=False):
     """Attach prepared graphs for one generation, or detach them without releasing them."""
+    if disable_recovery:
+        if hasattr(model, "_onyx_replay_backend"):
+            del model._onyx_replay_backend
+        model._onyx_replay_disabled = True
+        return
+    if hasattr(model, "_onyx_replay_disabled"):
+        del model._onyx_replay_disabled
     if backend is not None:
         model._onyx_replay_backend = backend
     elif hasattr(model, "_onyx_replay_backend"):
@@ -65,10 +72,21 @@ def summarize(cases):
     reductions = {mode: 1 - totals[f"{mode}_graph"] / totals[mode] for mode in modes if f"{mode}_graph" in totals}
     if reductions:
         summary["graph_latency_reduction_vs_scalar"] = reductions
+    off_modes = [m for m in modes if m.endswith("_off")]
+    if off_modes and cases and "runs" in cases[0]:
+        summary["no_recovery_parity"] = {
+            m: {
+                "matched": sum(1 for c in cases if all(r.get("matches_target", True) for r in c["runs"][m])),
+                "total": len(cases),
+                "diverged": [c["name"] for c in cases if not all(r.get("matches_target", True) for r in c["runs"][m])],
+            }
+            for m in off_modes
+        }
     return summary
 
 
-def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GAMMA,)):
+def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GAMMA,),
+        include_no_recovery=False):
     if output.exists():
         raise ValueError("Choose a new output filename; benchmark evidence is not overwritten")
     if (not gammas or len(set(gammas)) != len(gammas)
@@ -83,13 +101,18 @@ def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GA
     graphs = getattr(target_model, "_onyx_replay_backend", None)
     draft_configuration = prepare_draft_backend(pair.draft.model, resolve_draft_backend())
     modes = select_modes(replay_configuration, gammas)
+    mode_specs = {mode: (gamma, graph, False) for mode, (gamma, graph) in modes.items()}
+    if include_no_recovery:
+        for gamma in gammas:
+            mode_specs[f"gamma{gamma}_off"] = (gamma, False, True)
     vocabulary = get_token_byte_vocabulary(pair.target.tokenizer, pair.target.model.config.vocab_size)
     report = {"corpus_sha256": hashlib.sha256(corpus_bytes).hexdigest(), "corpus_version": 1,
               "settings": {"repetitions": repetitions, "warmups": 1, "split": split,
                            "measure": measure, "temperature": 0, "enable_thinking": False,
                            "dtype": "float16",
-                           "modes": {mode: dict(zip(("gamma", "graph_recovery"), modes[mode]))
-                                     for mode in modes},
+                           "modes": {mode: ({"gamma": g, "graph_recovery": gr, "recovery": "off"}
+                                            if off else {"gamma": g, "graph_recovery": gr})
+                                     for mode, (g, gr, off) in mode_specs.items()},
                            "replay_backend": replay_configuration,
                            "draft_backend": draft_configuration},
               "models": {role: {"id": getattr(pair, role).model_id, "revision": getattr(pair, role).revision}
@@ -117,8 +140,8 @@ def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GA
 
             def generate(mode):
                 nonlocal expected
-                gamma, graph = modes[mode]
-                use_replay_backend(target_model, graphs if graph else None)
+                gamma, graph, off = mode_specs[mode]
+                use_replay_backend(target_model, graphs if graph else None, disable_recovery=off)
                 torch.cuda.synchronize(device)
                 torch.cuda.reset_peak_memory_stats(device)
                 started = time.perf_counter()
@@ -149,22 +172,26 @@ def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GA
                 signature = (ids, result.finish_reason)
                 if expected is None:
                     expected = signature
-                if signature != expected:
+                matches_target = signature == expected
+                if not off and not matches_target:
                     raise RuntimeError(f"Greedy output mismatch: {case['name']} / {mode}; expected={expected}; actual={signature}")
                 if result.finish_reason not in ("eos", "stop"):
                     raise RuntimeError(f"Incomplete output: {case['name']} / {mode}")
-                return {"seconds": seconds, "ttft_seconds": first, "token_ids": ids,
+                item = {"seconds": seconds, "ttft_seconds": first, "token_ids": ids,
                         "finish_reason": result.finish_reason,
                         "speculation": speculation._asdict() if speculation is not None else None,
                         "peak_allocated_bytes": torch.cuda.max_memory_allocated(device)}
+                if off:
+                    item["matches_target"] = matches_target
+                return item
 
-            for mode in modes:  # Warm all modes and establish the target oracle first.
+            for mode in mode_specs:  # Warm all modes and establish the target oracle first.
                 generate(mode)
             gc.collect()
             torch.cuda.synchronize(device)
             allocation = torch.cuda.memory_allocated(device)
-            runs = {mode: [] for mode in modes}
-            names = list(modes)
+            runs = {mode: [] for mode in mode_specs}
+            names = list(mode_specs)
             for repetition in range(repetitions):
                 offset = (index + repetition) % len(names)
                 for mode in names[offset:] + names[:offset]:
@@ -174,9 +201,9 @@ def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GA
             if torch.cuda.memory_allocated(device) != allocation:
                 raise RuntimeError(f"Retained GPU allocation: {case['name']}")
             row = {**case, "prompt_token_count": len(prompt.token_ids), "runs": runs,
-                   "median_seconds": {mode: statistics.median(r["seconds"] for r in runs[mode]) for mode in modes},
+                   "median_seconds": {mode: statistics.median(r["seconds"] for r in runs[mode]) for mode in mode_specs},
                    "min_max_seconds": {mode: [min(r["seconds"] for r in runs[mode]),
-                                                max(r["seconds"] for r in runs[mode])] for mode in modes}}
+                                                max(r["seconds"] for r in runs[mode])] for mode in mode_specs}}
             report["cases"].append(row)
             report["summary"] = summarize(report["cases"])
             save()
@@ -202,13 +229,15 @@ def main():
     parser.add_argument("--measure", action="store_true", help="Separate instrumented diagnostic run")
     parser.add_argument("--gamma", type=int, nargs="+", default=[DEFAULT_GAMMA],
                         help="Speculative gammas to compare with target-only (default: %(default)s)")
+    parser.add_argument("--include-no-recovery", action="store_true",
+                        help="Also time ONYX_REPLAY_BACKEND=off (skips 1-ULP tie recovery) and report parity")
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error("repetitions must be positive")
     if min(args.gamma) < 1 or len(set(args.gamma)) != len(args.gamma):
         parser.error("gammas must be distinct positive integers")
     run(args.output, repetitions=args.repetitions, split=args.split, measure=args.measure,
-        gammas=tuple(args.gamma))
+        gammas=tuple(args.gamma), include_no_recovery=args.include_no_recovery)
 
 
 if __name__ == "__main__":

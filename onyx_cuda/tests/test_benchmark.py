@@ -149,3 +149,30 @@ def test_graph_shutdown_during_the_run_fails_instead_of_timing_scalar_recovery(b
     saved = json.loads(output.read_text())
     assert not saved["complete"] and "Graph recovery closed" in saved["error"]
     assert benchmark.closes == 1
+
+
+def test_include_no_recovery_times_off_mode_and_reports_parity(benchmark, tmp_path, monkeypatch):
+    import onyx_cuda.benchmark as module
+    from onyx_cuda.generation import (AcceptedTokenEvent, GenerationFinishedEvent, GenerationResult,
+                                      SpeculationStats)
+
+    seen = []
+    def generate(*, gamma, measure, **kwargs):
+        off = getattr(benchmark.model, "_onyx_replay_disabled", False)
+        seen.append((gamma, off, getattr(benchmark.model, "_onyx_replay_backend", None) is benchmark.graphs))
+        # Simulate a 1-ULP tie divergence on the regex case only when recovery is off.
+        token = 2 if (off and kwargs.get("regex")) else 1
+        speculation = SpeculationStats(2, 1, 1, {"graph_replay_fallbacks": 0}) if gamma else None
+        yield AcceptedTokenEvent(token)
+        yield GenerationFinishedEvent(GenerationResult([token], None, "eos", speculation=speculation))
+
+    monkeypatch.setattr(module, "generate_speculative_events", generate)
+    report = benchmark.run(tmp_path / "report_off.json", repetitions=1, include_no_recovery=True)
+    off_mode = f"gamma{DEFAULT_GAMMA}_off"
+    assert off_mode in report["settings"]["modes"]
+    assert report["complete"] and report["correctness_passed"]
+    assert report["summary"]["no_recovery_parity"][off_mode]["matched"] == 1
+    assert report["summary"]["no_recovery_parity"][off_mode]["total"] == 2
+    assert len(report["summary"]["no_recovery_parity"][off_mode]["diverged"]) == 1
+    assert any(off and not has_graph for _, off, has_graph in seen)
+    assert not hasattr(benchmark.model, "_onyx_replay_disabled")

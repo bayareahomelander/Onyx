@@ -316,9 +316,10 @@ def _verify_proposal(
                     choices = _timed_grammar_choices(
                         grammar_constraint, verify_grammar_state, eos_token_ids, mask_times
                     )
-        if attempt == 0 and checkpoint is not None and not checkpoint.target_is_canonical and ambiguous_logits(
-            target_logits, len(verified_token_ids), position_choices,
-        ):
+        if (attempt == 0 and checkpoint is not None and not checkpoint.disabled
+                and not checkpoint.target_is_canonical and ambiguous_logits(
+                    target_logits, len(verified_token_ids), position_choices,
+                )):
             if grammar_constraint is not None:
                 _release_grammar_states(grammar_constraint, verified_grammar_states, live_grammar_states)
             target_logits = checkpoint.replay(target_cache, input_ids, generated_token_ids)

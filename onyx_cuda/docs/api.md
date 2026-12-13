@@ -125,7 +125,7 @@ during a stream arrives as an `error` object followed by `[DONE]`.
 | Draft decoding | CUDA graphs for the pinned draft; ordinary forward otherwise |
 | Thinking | Disabled |
 | Context / maximum output | 8192 tokens including prompt / 4096 output tokens |
-| Numerical recovery | Graph recovery on the validated Linux RTX 2080 Ti, scalar elsewhere |
+| Numerical recovery | Self-qualifying graph recovery on supported Qwen2/Qwen3 CUDA targets, scalar fallback elsewhere |
 
 No model overrides are needed for the default setup.
 
@@ -135,15 +135,20 @@ consumes the last proposal and the next token together. The target still
 verifies every proposed token, so they change speed, not output. Set
 `ONYX_DRAFT_BACKEND=eager` to use the ordinary draft forward.
 
-Graph recovery processes unconstrained emitted history in eight-token blocks,
-with two/three-token blocks and scalar steps for remainders. The default
-(`auto`) enables it only where it was qualified: Linux, an RTX 2080 Ti (compute
-capability 7.5, 68 SMs), and the pinned target and library versions. Elsewhere,
-or if preparing its graphs runs out of GPU memory, the server starts with scalar
+Graph recovery processes unconstrained emitted history in multi-token blocks
+with CUDA graphs (`bmm` where tiled `bmm` matches scalar `F.linear` bitwise,
+such as Turing `sm_75`, or exact `M=1` per-layer stage graphs elsewhere), and
+verifies bitwise equality on both logits and KV caches against scalar decoding
+at startup. The default (`auto`) enables it on any supported FP16 Qwen2/Qwen3
+CUDA target (Linux or Windows) that passes startup verification; if unsupported,
+unverified, or out of memory during setup, the server starts with scalar
 recovery and `GET /` reports why. Set `ONYX_REPLAY_BACKEND=scalar` to disable
-it, or `graph` to require it on any capability 7.5 GPU. Recovery beyond 6144
-tokens of context uses scalar steps: each graph block briefly holds an extra
-copy of the KV cache, which no longer fits beside the draft graphs.
+graph recovery while keeping exact scalar recovery, `graph` to require verified
+graph recovery at startup, or `off` to explicitly disable numerical recovery
+(trades strict 1-ULP FP16 tie parity with target-only for zero replay cost).
+Recovery beyond 6144 tokens of context uses scalar steps: each graph block
+briefly holds an extra copy of the KV cache, which can exceed GPU memory
+alongside the draft graphs.
 
 ## Settings
 
@@ -155,7 +160,7 @@ Set environment variables in the server's terminal before startup:
 | `ONYX_TARGET_REVISION`, `ONYX_DRAFT_REVISION` | Pinned revisions | Commit hashes for custom models |
 | `ONYX_SPECULATIVE_GAMMA` | `3` | Draft tokens per step; `0` selects target-only generation |
 | `ONYX_DRAFT_BACKEND` | `graph` | `eager` uses the ordinary draft forward |
-| `ONYX_REPLAY_BACKEND` | `auto` | `scalar` disables graph recovery; `graph` requires it on any CUDA capability 7.5 GPU and fails startup if it cannot be prepared |
+| `ONYX_REPLAY_BACKEND` | `auto` | `scalar` disables graph recovery; `graph` requires startup-verified graph recovery; `off` disables numerical recovery (opt-in, trades 1-ULP tie parity for zero replay cost) |
 | `ONYX_MAX_CONTEXT_TOKENS` | `8192` | Prompt plus requested output tokens |
 | `ONYX_MAX_OUTPUT_TOKENS` | `4096` | Maximum requested output; an omitted budget uses the smallest of 1024, this limit, and the room the prompt leaves |
 | `ONYX_MAX_ACTIVE_REQUESTS` | `8` | Running or queued completions; excess requests receive HTTP 429 |

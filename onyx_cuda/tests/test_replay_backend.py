@@ -14,7 +14,8 @@ def test_backend_selection_and_unsupported_model(monkeypatch):
     monkeypatch.setenv("ONYX_REPLAY_BACKEND", "graph")
     assert resolve_replay_backend() == "graph"
     assert resolve_replay_backend("scalar") == "scalar"
-    with pytest.raises(ValueError, match="scalar or graph"):
+    assert resolve_replay_backend("off") == "off"
+    with pytest.raises(ValueError, match="auto, scalar, graph, or off"):
         resolve_replay_backend("automatic")
     model = SimpleNamespace()
     assert prepare_replay_backend(model)["active"] == "scalar"
@@ -233,34 +234,76 @@ def test_setup_reuse_and_release(monkeypatch):
     close_replay_backend(model)
 
 
-@pytest.mark.parametrize("platform, sm_count, reason", [
-    ("linux", 68, None),
-    ("win32", 68, "automatic graph recovery is validated only on Linux"),
-    ("linux", 72, "automatic graph recovery is validated only on the RTX 2080 Ti"),
-])
-def test_auto_enables_graphs_only_on_validated_setup(monkeypatch, platform, sm_count, reason):
+def test_auto_self_qualifies_and_falls_back_on_verification_failure(monkeypatch):
     import onyx_cuda.replay_backend as replay
+
     class Backend:
+        strategy = "stage"
         def __init__(self, model):
-            self.closed = False; self.setup_seconds = 3
+            self.closed = False
+            self.setup_seconds = 3
         def close(self):
             self.closed = True
+
     monkeypatch.setattr(replay, "_unsupported_reason", lambda model: None)
     monkeypatch.setattr(replay, "GraphReplayBackend", Backend)
-    monkeypatch.setattr(replay.sys, "platform", platform)
-    monkeypatch.setattr(replay.torch.cuda, "get_device_properties",
-                        lambda device: SimpleNamespace(multi_processor_count=sm_count))
-    model = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device="cuda:0")]))
+    model = SimpleNamespace()
     configuration = prepare_replay_backend(model, "auto")
-    assert configuration["requested"] == "auto"
-    if reason is None:
-        assert configuration["active"] == "graph"
-        assert model._onyx_replay_backend.setup_seconds == 3
-        close_replay_backend(model)
-    else:
-        assert configuration == {"requested": "auto", "active": "scalar", "reason": reason,
-                                 "setup_seconds": 0.0}
-        assert not hasattr(model, "_onyx_replay_backend")
+    assert configuration == {"requested": "auto", "active": "graph", "strategy": "stage", "setup_seconds": 3}
+    assert model._onyx_replay_backend.setup_seconds == 3
+    close_replay_backend(model)
+
+    emptied = []
+    def mismatch(model):
+        raise replay._BitwiseVerificationError("graph replay did not match scalar decoding bitwise on this GPU")
+    monkeypatch.setattr(replay, "GraphReplayBackend", mismatch)
+    monkeypatch.setattr(replay.torch.cuda, "empty_cache", lambda: emptied.append(True))
+    fallback = prepare_replay_backend(model, "auto")
+    assert fallback == {
+        "requested": "auto", "active": "scalar", "setup_seconds": 0.0,
+        "reason": "graph replay did not match scalar decoding bitwise on this GPU",
+    }
+    assert emptied and not hasattr(model, "_onyx_replay_backend")
+    with pytest.raises(RuntimeError, match="bitwise"):
+        prepare_replay_backend(model, "graph")
+
+
+def test_off_mode_disables_checkpoint_and_cleans_up():
+    model = SimpleNamespace()
+    assert prepare_replay_backend(model, "off") == {"requested": "off", "active": "off", "setup_seconds": 0.0}
+    assert getattr(model, "_onyx_replay_disabled", False) is True
+    checkpoint = GreedyCheckpoint(model, [8], None, set())
+    assert checkpoint.disabled is True
+    assert checkpoint.replay_backend is None
+    cache = HistoryCache()
+    checkpoint.seed(cache, torch.zeros(1, 9))
+    assert checkpoint.cache is None  # Off mode skips prompt KV snapshot.
+    checkpoint.before_forward(torch.tensor([[5, 5, 5, 5]]))
+    assert checkpoint.target_is_canonical is True
+    assert prepare_replay_backend(model, "scalar") == {"requested": "scalar", "active": "scalar", "setup_seconds": 0.0}
+    assert not hasattr(model, "_onyx_replay_disabled")
+    prepare_replay_backend(model, "off")
+    close_replay_backend(model)
+    assert not hasattr(model, "_onyx_replay_disabled")
+
+
+def test_stage_widths_and_expected_tokens_forwarding():
+    calls = []
+    class StageFake:
+        widths = (2, 3, 8, 16)
+        supports_expected_tokens = True
+        def extend(self, cache, ids, *, expected_tokens=None, exact_last=False):
+            calls.append((ids.shape[1], list(expected_tokens), exact_last))
+            return cache.extend(None, ids)
+
+    model = SimpleNamespace(_onyx_replay_backend=StageFake())
+    checkpoint = GreedyCheckpoint(model, [8], None, set())
+    cache = HistoryCache()
+    checkpoint.seed(cache, torch.nn.functional.one_hot(torch.tensor([5]), 9).float())
+    checkpoint.replay(cache, torch.tensor([[5]]), [5] * 19)
+    assert calls == [(16, [5] * 16, False), (2, [5] * 2, True)]
+    assert checkpoint.chunked_history_tokens == 18
+    assert checkpoint.graph_replay_fallbacks == 0
 
 
 def test_auto_keeps_scalar_when_graph_setup_exhausts_memory(monkeypatch):
@@ -442,14 +485,120 @@ def test_graph_recovery_exact_concurrent_streams_and_cleanup(monkeypatch):
     close_replay_backend(pair.target.model)
     from onyx_cuda.replay_backend import GraphReplayBackend
     original_build = GraphReplayBackend._build
+    original_stage = GraphReplayBackend._build_stage_width
     attempts = []
     def fail_during_setup(self, module, width):
         if width == 8:
             raise RuntimeError("injected graph setup failure")
         attempts.append(True)
         original_build(self, module, width)
+    def fail_during_stage_setup(self, model, width):
+        if width == 8:
+            raise RuntimeError("injected graph setup failure")
+        attempts.append(True)
+        return original_stage(self, model, width)
     with monkeypatch.context() as patch:
         patch.setattr(GraphReplayBackend, "_build", fail_during_setup)
+        patch.setattr(GraphReplayBackend, "_build_stage_width", fail_during_stage_setup)
         with pytest.raises(RuntimeError, match="injected graph setup failure"):
             prepare_replay_backend(pair.target.model)
     assert not hasattr(pair.target.model, "_onyx_replay_backend")
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-0.6B"])
+def test_graph_recovery_self_qualifies_bitwise_on_qwen2_and_qwen3(model_id, monkeypatch, record_model_revision):
+    from concurrent.futures import ThreadPoolExecutor
+    from onyx_cuda.cache import CacheState, snapshot_cache
+    from onyx_cuda.model import load_model
+    from onyx_cuda.prefill import prefill
+    from onyx_cuda.prompt import format_prompt
+    from onyx_cuda.revisions import MODEL_REVISIONS
+    from onyx_cuda.replay_backend import GraphReplayBackend
+
+    loaded = load_model(model_id, revision=MODEL_REVISIONS[model_id])
+    record_model_revision(model_id, loaded)
+    model = loaded.model
+    configuration = prepare_replay_backend(model, "auto")
+    assert configuration["active"] == "graph", configuration
+    assert configuration["strategy"] in ("bmm", "stage")
+    backend = model._onyx_replay_backend
+    try:
+        ids = format_prompt(loaded.tokenizer, [{"role": "user", "content": "Explain caching."}],
+                            enable_thinking=False).token_ids
+        max_w = max(backend.widths)
+        with torch.inference_mode():
+            initial = prefill(model, ids)
+            seed = CacheState.from_prefill(initial.past_key_values, initial.logits.device)
+            scalar = snapshot_cache(seed)
+            token = initial.token_id.item()
+            inputs, rows, references = [], [], {}
+            for i in range(max_w):
+                inputs.append(token)
+                row = scalar.extend(model, torch.tensor([[token]], device="cuda"))
+                rows.append(row)
+                token = row[:, -1].argmax(-1).item()
+                if i + 1 in backend.widths:
+                    references[i + 1] = (snapshot_cache(scalar), torch.cat(rows, 1))
+
+        def run(width):
+            stream = torch.cuda.Stream()
+            with torch.cuda.stream(stream), torch.inference_mode():
+                cache = snapshot_cache(seed)
+                actual = backend.extend(cache, torch.tensor([inputs[:width]], device="cuda"))
+                stream.synchronize()
+                reference, expected = references[width]
+                return (torch.equal(actual, expected)
+                        and torch.equal(cache.attention_mask, reference.attention_mask)
+                        and torch.equal(cache.cache_position, reference.cache_position)
+                        and all(torch.equal(a.keys, b.keys) and torch.equal(a.values, b.values)
+                                for a, b in zip(cache.past_key_values.layers, reference.past_key_values.layers)))
+
+        torch.cuda.synchronize()
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            assert all(executor.map(run, (max_w, 2, 3, 8)))
+
+        # Verify expected_tokens fast-head path preserves exact KV cache, exact argmax,
+        # and exact final logits when exact_last=True.
+        with torch.inference_mode():
+            cache = snapshot_cache(seed)
+            reference, expected = references[max_w]
+            expected_ids = expected.argmax(-1)[0].tolist()
+            actual = backend.extend(cache, torch.tensor([inputs[:max_w]], device="cuda"),
+                                    expected_tokens=expected_ids, exact_last=True)
+            assert actual is not None
+            assert actual.argmax(-1)[0].tolist() == expected_ids
+            assert torch.equal(actual[:, -1, :], expected[:, -1, :])
+            assert all(torch.equal(a.keys, b.keys) and torch.equal(a.values, b.values)
+                       for a, b in zip(cache.past_key_values.layers, reference.past_key_values.layers))
+            # A corrupted expected token triggers exact recomputation and preserves exact mismatch detection.
+            bad_expected = list(expected_ids)
+            bad_expected[0] = (bad_expected[0] + 1) % expected.shape[-1]
+            cache2 = snapshot_cache(seed)
+            actual2 = backend.extend(cache2, torch.tensor([inputs[:max_w]], device="cuda"),
+                                     expected_tokens=bad_expected, exact_last=False)
+            assert torch.equal(actual2[:, 0, :], expected[:, 0, :])
+            assert actual2.argmax(-1)[0].tolist() == expected_ids
+
+        # OOM mid-replay leaves caller cache untouched and keeps graphs reusable.
+        original_call = GraphReplayBackend.__call__
+        def exhaust(self, **kwargs):
+            original_call(self, **kwargs)
+            raise torch.OutOfMemoryError("injected OOM")
+        cache = snapshot_cache(seed)
+        length = cache.length
+        with monkeypatch.context() as patch:
+            patch.setattr(GraphReplayBackend, "__call__", exhaust)
+            assert backend.extend(cache, torch.tensor([inputs[:8]], device="cuda")) is None
+        assert cache.length == length and not backend.closed
+        assert backend.extend(cache, torch.tensor([inputs[:8]], device="cuda")) is not None
+        assert cache.length == length + 8
+        del initial, seed, scalar, references, row, rows, cache, cache2, actual, actual2
+    finally:
+        close_replay_backend(model)
+    assert backend.closed and not hasattr(model, "_onyx_replay_backend")
+    # Also verify off mode cleanly disables recovery without leaking tensors.
+    assert prepare_replay_backend(model, "off")["active"] == "off"
+    assert getattr(model, "_onyx_replay_disabled", False) is True
+    close_replay_backend(model)
+    assert not hasattr(model, "_onyx_replay_disabled")

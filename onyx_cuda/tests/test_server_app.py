@@ -121,6 +121,21 @@ def test_target_only_does_not_prepare_graphs():
         assert configuration["reason"] == "speculation is disabled"
 
 
+def test_replay_backend_off_mode_startup_status_and_shutdown():
+    model = SimpleNamespace()
+    engine = SimpleNamespace(target=SimpleNamespace(model=model), draft=None)
+    with TestClient(create_app(engine=engine, replay_backend="off")) as client:
+        assert getattr(model, "_onyx_replay_disabled", False) is True
+        configuration = client.get("/").json()["replay_backend"]
+        assert configuration == {"requested": "off", "active": "off", "setup_seconds": 0.0}
+    assert not hasattr(model, "_onyx_replay_disabled")
+    with TestClient(create_app(engine=object(), gamma=0, replay_backend="off")) as client:
+        configuration = client.get("/").json()["replay_backend"]
+        assert configuration["requested"] == "off"
+        assert configuration["active"] == "scalar"
+        assert configuration["reason"] == "speculation is disabled"
+
+
 def test_demo_page_is_served_and_races_through_this_api():
     with TestClient(create_app(engine=object(), gamma=0)) as client:
         page = client.get("/demo")
