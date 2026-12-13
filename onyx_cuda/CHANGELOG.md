@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Features
+
+- Graph-based numerical recovery (`GraphReplayBackend`) now self-qualifies on
+  supported FP16 Qwen2 and Qwen3 CUDA targets on both Linux and Windows instead
+  of restricting automatic activation to Linux RTX 2080 Ti (`sm_75`) and
+  `Qwen3-8B`. At startup it probes tiled `bmm`/`baddbmm` per linear shape
+  (keeping the fast `bmm` path wherever it matches scalar `F.linear` bitwise),
+  falls back to exact `M=1` per-layer stage CUDA graphs with direct GQA SDPA
+  and margin-guarded batched `lm_head` elsewhere, and verifies bitwise equality
+  of both logits and KV caches against scalar decoding before enabling.
+- Added opt-in `ONYX_REPLAY_BACKEND=off` to disable canonical numerical
+  recovery (skipping prompt KV snapshots and 1-ULP FP16 tie replays when strict
+  1-ULP tie parity with target-only is not required), plus
+  `--include-no-recovery` in `python -m onyx_cuda.benchmark` to time it and
+  report parity alongside exact modes.
+- Added a pre-load CUDA VRAM guard (`ONYX_VRAM_GUARD=on|off`, default `on`) in
+  model loading and server startup that estimates FP16 weight size via a `meta`
+  skeleton and fails fast before loading weights when estimated weights exceed
+  free CUDA VRAM (after reclaiming unused PyTorch allocator cache), reporting
+  required vs. free/total VRAM and model override settings.
+
 ### Fixes
 
 - A schema `pattern` may now use `(` and `?` inside a character class, as in
@@ -29,6 +50,14 @@
   to six times per request, nine for greedy `n=4`, and output validation no
   longer compiles patterns at all. A greedy request with `n` above 1 decodes
   and validates its output once.
+- Decoupled general CUDA GPU tests from the hardcoded `Qwen3-8B` default with
+  pytest CLI options (`--target-model`, `--draft-model`, `--target-revision`,
+  `--draft-revision`) and a `gpu_8b` marker for default-8B release-gate tests
+  on 22+ GiB GPUs, allowing the model-agnostic CUDA suite to run on smaller
+  GPUs against a fitting compatible pair.
+- Validated draft CUDA graphs and self-qualifying `stage` graph recovery on a
+  Windows 11 RTX 4050 (6 GiB, `sm_89`) with `Qwen2.5-1.5B-Instruct` +
+  `Qwen2.5-0.5B-Instruct` (see `docs/performance.md`).
 
 ### Packaging
 

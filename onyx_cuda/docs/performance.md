@@ -56,6 +56,39 @@ total was within 0.1% of December 7, every output matched December 7's token
 for token, and acceptance and recovery counts were unchanged. Regex and JSON
 requests took 2-4 ms less each, which shows only in the shortest cases.
 
+## December 12 Windows RTX 4050 check (1.5B + 0.5B)
+
+On Windows 11 with a 6 GiB RTX 4050 Laptop GPU (`sm_89`), the default FP16
+`Qwen3-8B` target (16.18 GiB weights alone) does not fit in VRAM, so the
+48-case benchmark ran against the pinned `Qwen/Qwen2.5-1.5B-Instruct` target
+and `Qwen/Qwen2.5-0.5B-Instruct` draft (3.80 GiB FP16 weights, 1 warmup + 3
+measured runs, draft graphs active):
+
+| Mode | Aggregate speedup over target-only | Parity vs. target-only |
+| --- | ---: | ---: |
+| Fixed gamma 3, draft graphs, scalar recovery (`ONYX_REPLAY_BACKEND=scalar`) | 0.972x | 48 / 48 |
+| Fixed gamma 3, draft graphs, self-qualifying `stage` graph recovery (default `auto`) | **1.117x** | 48 / 48 |
+| Fixed gamma 3, draft graphs, recovery disabled (`ONYX_REPLAY_BACKEND=off`, opt-in) | **1.624x** | 47 / 48 |
+
+On Ada Lovelace (`sm_89`), tiled `bmm` does not match scalar `F.linear`
+bitwise, so startup self-qualification automatically selects the exact `M=1`
+per-layer `stage` graph strategy (13.7 s setup, 4.22 GiB peak allocated VRAM
+vs. 4.17 GiB target-only). Across 21 FP16 near-tie recoveries (1,450 chunked
+history tokens, 0 fallbacks), `stage` graphs cut total generation latency by
+12.9% vs. scalar recovery and lifted every non-short category above 1.0x (code
+0.866x to 1.067x, prose 0.992x to 1.083x, changing 0.945x to 1.062x). Opt-in
+`ONYX_REPLAY_BACKEND=off` skipped those replays for 1.624x aggregate (1.907x on
+code, 1.737x on JSON, 1.630x on regex), with 47/48 exact matches (`cache_long`
+diverged at a 1-ULP tie). Because a 1.5B target is only 3x larger than the 0.5B
+draft (vs. 16x for 8B), replay-free speedups are lower than on 8B and 2-5 token
+short replies remain ~0.84x-0.88x.
+
+On Windows, draft CUDA graphs cut draft decode time from 23.2-27.4 ms/proposal
+(eager) to 2.9-7.8 ms/proposal (3x-9x faster draft) with 4.3-4.8 s setup,
+reducing replay-free total latency by 46%-53%. Post-`3508854`/`14872d5`
+verification on the default 8B pair on a 22 GiB RTX 2080 Ti (confirming `bmm`
+strategy selection and 8B benchmark parity) is pending.
+
 ## Earlier measurements
 
 Earlier on September 28, before draft catch-up steps were folded into the next
@@ -102,7 +135,10 @@ memory, that recovery continues with scalar steps and later requests keep the
 graphs. The CUDA test suite separates general GPU tests—runnable on smaller
 GPUs with `--target-model` / `--draft-model` pytest options—from
 `gpu_8b`-marked release-gate tests targeting the default 8B pair on 22+ GiB
-GPUs. Draft graphs have not yet been validated on a Windows GPU.
+GPUs. Draft CUDA graphs and self-qualifying `stage` graph recovery were
+validated on Windows 11 (RTX 4050 6 GiB) on December 12-13, 2026 across the
+decoupled GPU tests, `validate_model` (8192 context), live Uvicorn API/SSE
+checks, and the 48-case benchmark.
 
 ## Reproducing
 
@@ -113,10 +149,14 @@ python -m onyx_cuda.benchmark --output validation/speedups.json
 ```
 
 One interleaved run times target-only and fixed gamma 3 generation, and adds a
-graph-recovery mode when the GPU supports it (compute capability 7.5).
-`--gamma 2 3` compares several gammas in the same run.
-Every mode uses the configured draft backend, draft graphs by default. Every
-speculative output must match target-only generation token for token. The report
-records which modes ran and why a graph backend was unavailable. Each speculative
-run also records its proposal, acceptance, and recovery counts, and a graph mode
-fails if any of its recoveries fell back to scalar steps.
+graph-recovery mode when the target passes startup bitwise self-qualification
+(`bmm` strategy where tiled `bmm` matches scalar `F.linear` bitwise, or `stage`
+strategy otherwise). `--gamma 2 3` compares several gammas in the same run, and
+`--include-no-recovery` also times `ONYX_REPLAY_BACKEND=off` and reports its
+exact-match parity against target-only. Every mode uses the configured draft
+backend, draft graphs by default. Every exact speculative mode must match
+target-only generation token for token. The report records which modes ran,
+which recovery strategy was selected, and why a graph backend was unavailable.
+Each speculative run also records its proposal, acceptance, and recovery
+counts, and a graph mode fails if any of its recoveries fell back to scalar
+steps.
