@@ -7,7 +7,7 @@ pub mod regex_engine;
 pub mod schema;
 
 pub use constraint::{ConstraintEngine, ConstraintError, ScanKey};
-pub use grammar::{CompiledGrammar, GrammarConstraint, DEFAULT_SCAN_CACHE_ENTRIES};
+pub use grammar::{CompiledGrammar, GrammarConstraint, TokenVocabulary, DEFAULT_SCAN_CACHE_ENTRIES};
 pub use json_engine::{CompiledJsonSchema, JsonEngine};
 pub use regex_engine::{CompiledRegex, RegexEngine};
 

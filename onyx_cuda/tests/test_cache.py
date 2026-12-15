@@ -68,6 +68,64 @@ def test_cache_state_length_and_invalid_rollback():
     assert state.cache_position.tolist() == [0, 1]
 
 
+def test_all_ones_mask_tracking_survives_inference_mode_and_detects_mutation():
+    from types import SimpleNamespace
+    from transformers.cache_utils import DynamicCache
+
+    class DummyModel:
+        def __init__(self, mutate_mask=False):
+            self.mutate_mask = mutate_mask
+
+        def __call__(self, *, input_ids, attention_mask, past_key_values, cache_position, use_cache):
+            if self.mutate_mask:
+                attention_mask[0, 0] = 0
+            keys = torch.zeros(1, 1, input_ids.shape[1], 2)
+            past_key_values.update(keys, keys.clone(), 0)
+            return SimpleNamespace(
+                logits=torch.zeros(1, input_ids.shape[1], 4),
+                past_key_values=past_key_values,
+            )
+
+    kv = DynamicCache()
+    kv.update(torch.zeros(1, 1, 3, 2), torch.zeros(1, 1, 3, 2), 0)
+    with torch.inference_mode():
+        state = CacheState.from_prefill(kv, torch.device("cpu"))
+        assert state.has_unmodified_all_ones_mask() is True
+        fork = snapshot_cache(state)
+        assert fork.has_unmodified_all_ones_mask() is True
+
+        state.extend(DummyModel(), torch.tensor([[1, 2]], dtype=torch.long))
+        assert state.has_unmodified_all_ones_mask() is True
+        assert not state.attention_mask.is_inference()
+
+        state.crop(4)
+        assert state.has_unmodified_all_ones_mask() is True
+        assert not state.attention_mask.is_inference()
+
+        # In-place mutation inside inference_mode invalidates tracking and stays invalidated.
+        state.attention_mask[0, 0] = 0
+        assert state.has_unmodified_all_ones_mask() is False
+        state.extend(DummyModel(), torch.tensor([[3]], dtype=torch.long))
+        assert state.has_unmodified_all_ones_mask() is False
+        state.crop(3)
+        assert state.has_unmodified_all_ones_mask() is False
+
+        # Mutating the mask inside model() during extend clears tracking.
+        clean_kv = DynamicCache()
+        clean_kv.update(torch.zeros(1, 1, 2, 2), torch.zeros(1, 1, 2, 2), 0)
+        mutated_in_model = CacheState.from_prefill(clean_kv, torch.device("cpu"))
+        assert mutated_in_model.has_unmodified_all_ones_mask() is True
+        mutated_in_model.extend(DummyModel(mutate_mask=True), torch.tensor([[1]], dtype=torch.long))
+        assert mutated_in_model.has_unmodified_all_ones_mask() is False
+
+        # Directly tracking an inference tensor is still rejected.
+        inf_mask = torch.ones((1, 2), dtype=torch.long)
+        assert inf_mask.is_inference()
+        fork.attention_mask = inf_mask
+        fork._track_all_ones_mask(inf_mask)
+        assert fork.has_unmodified_all_ones_mask() is False
+
+
 @pytest.mark.gpu
 def test_draft_and_target_cache_crop_replay_matches_clean_logits(gpu_model_selection):
     pair = load_model_pair(selection=gpu_model_selection)

@@ -1,5 +1,6 @@
 """Cached token generation."""
 
+import ctypes
 import math
 import time
 from collections.abc import Iterator
@@ -12,7 +13,7 @@ from transformers.cache_utils import Cache
 from onyx_cuda.cache import CacheState
 from onyx_cuda.masking import TokenMask, apply_grammar_mask, grammar_argmax
 from onyx_cuda.prefill import prefill
-from onyx_cuda.vocabulary import TokenByteVocabulary
+from onyx_cuda.vocabulary import TokenByteVocabulary, get_native_vocabulary
 
 if TYPE_CHECKING:
     from onyx_cuda._rust import CompiledGrammar
@@ -204,6 +205,20 @@ def _grammar_choices(constraint, grammar_state: int, eos_token_ids: list[int]) -
     return [*valid_token_ids, *eos_token_ids]
 
 
+class _PinnedMaskSlot:
+    """One pinned host staging buffer with an event tracking its last H2D copy."""
+
+    __slots__ = ("u8", "bool_view", "buf_view", "event")
+
+    def __init__(self, vocab_size: int):
+        self.u8 = torch.empty(vocab_size, dtype=torch.uint8, pin_memory=True)
+        self.bool_view = self.u8.view(torch.bool)
+        self.buf_view = memoryview(
+            (ctypes.c_uint8 * vocab_size).from_address(self.u8.data_ptr())
+        ).cast("B")
+        self.event: torch.cuda.Event | None = None
+
+
 class _MaskedGrammar:
     """A native constraint whose selectable tokens are cached device masks.
 
@@ -213,21 +228,56 @@ class _MaskedGrammar:
     """
 
     _MASK_CAPACITY = 32
+    _STAGING_SLOTS = 4
 
     def __init__(self, constraint, device: torch.device):
         self._constraint = constraint
         self._device = device
+        self._vocab_size = constraint.vocab_size()
         self._masks: dict[tuple, torch.Tensor] = {}
+        self._staging: list[_PinnedMaskSlot] = []
+        self._staging_cursor = 0
 
     def __getattr__(self, name):
         if name.startswith("_"):
             raise AttributeError(name)
         return getattr(self._constraint, name)
 
+    def _acquire_staging_slot(self) -> _PinnedMaskSlot:
+        for slot in self._staging:
+            if slot.event is None or slot.event.query():
+                return slot
+        if len(self._staging) < self._STAGING_SLOTS:
+            slot = _PinnedMaskSlot(self._vocab_size)
+            self._staging.append(slot)
+            return slot
+        slot = self._staging[self._staging_cursor]
+        self._staging_cursor = (self._staging_cursor + 1) % self._STAGING_SLOTS
+        if slot.event is not None:
+            slot.event.synchronize()
+        return slot
+
+    def _upload_mask(self, grammar_state: int, eos: tuple[int, ...]) -> torch.Tensor:
+        eos_list = list(eos) if eos else []
+        if self._device.type != "cuda":
+            u8 = torch.empty(self._vocab_size, dtype=torch.uint8)
+            buf_view = memoryview(
+                (ctypes.c_uint8 * self._vocab_size).from_address(u8.data_ptr())
+            ).cast("B")
+            self._constraint.fill_blocked_token_mask(grammar_state, buf_view, eos_list)
+            return u8.view(torch.bool)
+        slot = self._acquire_staging_slot()
+        self._constraint.fill_blocked_token_mask(grammar_state, slot.buf_view, eos_list)
+        blocked = torch.empty(self._vocab_size, dtype=torch.bool, device=self._device)
+        blocked.copy_(slot.bool_view, non_blocking=True)
+        if slot.event is None:
+            slot.event = torch.cuda.Event()
+        slot.event.record(torch.cuda.current_stream(self._device))
+        return blocked
+
     def choices(self, grammar_state: int, eos_token_ids: list[int]):
-        scan_id, count = self._constraint.scan_valid_tokens(grammar_state)
+        scan_id, count, match = self._constraint.scan_state(grammar_state)
         # Same rules and list length as _grammar_choices for plain constraints.
-        match = self._constraint.is_match_state(grammar_state)
         if not match and not count:
             raise ValueError("Grammar constraint has no valid token continuation")
         if match and not count:
@@ -239,10 +289,7 @@ class _MaskedGrammar:
         key = (scan_id, eos)
         blocked = self._masks.pop(key, None)
         if blocked is None:
-            host = torch.frombuffer(self._constraint.blocked_token_mask(grammar_state), dtype=torch.bool)
-            blocked = host.to(self._device)
-            if eos:
-                blocked[list(eos)] = False
+            blocked = self._upload_mask(grammar_state, eos)
             if len(self._masks) >= self._MASK_CAPACITY:
                 del self._masks[next(iter(self._masks))]
         self._masks[key] = blocked
@@ -266,7 +313,8 @@ def _initialize_grammar_constraint(
     token_bytes = token_byte_vocabulary.token_bytes
     if len(token_bytes) != logits_vocab_size:
         raise ValueError("token_byte_vocabulary must match the model logits width")
-    constraint = _rust.GrammarConstraint(token_bytes)
+    native_vocab = get_native_vocabulary(token_byte_vocabulary)
+    constraint = _rust.GrammarConstraint(native_vocab)
     if grammar is not None:
         constraint.install_grammar(grammar)
     elif json_schema is not None:

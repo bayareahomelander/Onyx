@@ -52,6 +52,44 @@ class ScriptedCache:
         self.length = length
 
 
+def test_propose_tokens_extend_token_stops_immediately_on_eos_and_stop():
+    class ExtendTokenCache:
+        device = torch.device("cpu")
+
+        def __init__(self, tokens):
+            self._tokens = iter(tokens)
+            self.length = 4
+            self.calls = []
+            self.crops = []
+
+        def extend_token(self, model, input_ids):
+            self.calls.append(input_ids.flatten().tolist())
+            self.length += input_ids.shape[1]
+            return torch.tensor([next(self._tokens)], dtype=torch.long)
+
+        def crop(self, length):
+            self.crops.append(length)
+            self.length = length
+
+    # EOS on the first draft step must not execute remaining gamma steps.
+    eos_cache = ExtendTokenCache([99, 7, 8])
+    proposal = propose_tokens(None, eos_cache, [1], gamma=3, remaining_tokens=10, eos_token_ids=99)
+    assert proposal.token_ids == [99]
+    assert eos_cache.calls == [[1]]
+    assert eos_cache.crops == []
+    assert proposal.draft_cache_length_after == 5
+
+    # Stop sequence on the second draft step must stop before the third step.
+    stop_cache = ExtendTokenCache([2, 3, 4])
+    proposal = propose_tokens(
+        None, stop_cache, [1], gamma=3, remaining_tokens=10, eos_token_ids=99, stop_sequences=[[2, 3]]
+    )
+    assert proposal.token_ids == [2, 3]
+    assert stop_cache.calls == [[1], [2]]
+    assert stop_cache.crops == []
+    assert proposal.draft_cache_length_after == 6
+
+
 class TrackingGrammar:
     def __init__(self, valid_tokens, matching_histories):
         self.valid_tokens = valid_tokens
@@ -316,7 +354,7 @@ def test_constrained_draft_masks_invalid_token_and_validates_json(monkeypatch):
 
     assert result.token_ids == [1, 2]
     assert result.finish_reason == "stop"
-    assert ((1,), 2) in grammar.advance_calls
+    assert grammar.advance_calls.count(((1,), 2)) == 1
     assert all(token_id != 7 for _, token_id in grammar.advance_calls)
     assert not grammar.active_states
 

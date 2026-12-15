@@ -149,18 +149,15 @@ def test_wide_history_rejects_corrupt_emitted_and_current_tokens(bad_index):
 
 
 @pytest.mark.parametrize("constrained", [False, True])
-def test_scalar_and_constrained_history_never_use_graphs(constrained, monkeypatch):
+def test_scalar_history_without_backend_stays_scalar(constrained, monkeypatch):
     from test_speculative import TrackingGrammar
     class Grammar(TrackingGrammar):
         def get_valid_token_ids(self, state):
             return [4, 5]
     grammar = Grammar({}, set()) if constrained else None
     live = set()
-    def unexpected(*args):
-        pytest.fail("Constrained history used graph recovery")
-    model = SimpleNamespace(_onyx_replay_backend=SimpleNamespace(extend=unexpected)) if constrained else None
     monkeypatch.setattr("onyx_cuda.numerics.grammar_argmax", lambda logits, valid, **kw: logits.argmax(-1))
-    checkpoint = GreedyCheckpoint(model, [8], grammar, live)
+    checkpoint = GreedyCheckpoint(None, [8], grammar, live)
     cache = HistoryCache()
     checkpoint.seed(cache, torch.nn.functional.one_hot(torch.tensor([5]), 9).float())
     output = checkpoint.replay(cache, torch.tensor([[5, 4]]), [5] * 18)
@@ -172,6 +169,383 @@ def test_scalar_and_constrained_history_never_use_graphs(constrained, monkeypatc
         assert grammar.states[checkpoint.state] == tuple([5] * 18)
         grammar.release_states(list(live))
         assert not grammar.active_states
+
+
+@pytest.mark.parametrize("behavior", ["exact", "mismatch", "unsupported"])
+def test_constrained_history_uses_graphs_and_rolls_back_grammar_states(behavior, monkeypatch):
+    from test_speculative import TrackingGrammar
+
+    class Grammar(TrackingGrammar):
+        def get_valid_token_ids(self, state):
+            assert state in self.states
+            return [4, 5]
+
+    grammar = Grammar({}, set())
+    live = set()
+    calls = []
+
+    def extend(cache, ids):
+        calls.append(ids.shape[1])
+        if behavior == "unsupported":
+            return None
+        logits = cache.extend(None, ids)
+        if behavior == "mismatch":
+            logits[:, 1, 4] = 2
+        return logits
+
+    def select(logits, valid, **kw):
+        masked = torch.full_like(logits, -torch.inf)
+        masked[:, valid] = logits[:, valid]
+        return masked.argmax(-1)
+
+    model = SimpleNamespace(_onyx_replay_backend=SimpleNamespace(extend=extend))
+    monkeypatch.setattr("onyx_cuda.numerics.grammar_argmax", select)
+    checkpoint = GreedyCheckpoint(model, [8], grammar, live)
+    cache = HistoryCache()
+    checkpoint.seed(cache, torch.nn.functional.one_hot(torch.tensor([5]), 9).float())
+    output = checkpoint.replay(cache, torch.tensor([[5, 4]]), [5] * 18)
+    assert cache.past_key_values.tokens == [8] + [5] * 18
+    assert checkpoint.history_tokens == 17
+    if behavior == "exact":
+        assert checkpoint.chunked_history_tokens == 16
+        assert checkpoint.graph_replay_fallbacks == 0
+        assert calls == [8, 8]
+    else:
+        assert checkpoint.chunked_history_tokens == 0
+        assert checkpoint.graph_replay_fallbacks == 1
+        assert calls == [8]
+    assert checkpoint.proposal_tokens == 1 and checkpoint.skipped_proposal_tokens == 1
+    checkpoint.commit(cache, torch.tensor([[5, 4]]), 0, output)
+    assert grammar.states[checkpoint.state] == tuple([5] * 18)
+    assert len(grammar.active_states) == 1
+    grammar.release_states(list(live))
+    assert not grammar.active_states
+
+
+def test_supports_skips_all_ones_reduction_for_unmodified_prefill_mask(monkeypatch):
+    from onyx_cuda.cache import CacheState
+    from onyx_cuda.replay_backend import GraphReplayBackend
+    from transformers.cache_utils import DynamicCache
+
+    kv = DynamicCache()
+    keys = torch.zeros(1, 1, 4, 1)
+    kv.update(keys, keys.clone(), 0)
+    cache = CacheState.from_prefill(kv, torch.device("cpu"))
+    backend = GraphReplayBackend.__new__(GraphReplayBackend)
+    backend._model = lambda: SimpleNamespace(training=False)
+    backend.closed = False
+    backend.device = torch.device("cpu")
+    ids = torch.ones((1, 2), dtype=torch.long)
+
+    all_calls = []
+    original_all = torch.all
+
+    def tracked_all(tensor, *args, **kwargs):
+        all_calls.append(True)
+        return original_all(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "all", tracked_all)
+    assert backend.supports(cache, ids) is True
+    assert all_calls == []
+    # In-place mutation invalidates the cached version and forces verification.
+    cache.attention_mask[0, 0] = 0
+    assert backend.supports(cache, ids) is False
+    assert all_calls == [True]
+
+
+def test_multi_recovery_preserves_all_ones_mask_tracking_and_detects_mutation(monkeypatch):
+    from contextlib import nullcontext
+    from threading import RLock
+    from transformers.cache_utils import DynamicCache
+    from onyx_cuda.cache import CacheState
+    from onyx_cuda.replay_backend import GraphReplayBackend
+
+    class DummyModel:
+        training = False
+
+        def __call__(self, *, input_ids, attention_mask, past_key_values, cache_position, use_cache):
+            keys = torch.zeros(1, 1, input_ids.shape[1], 2)
+            past_key_values.update(keys, keys.clone(), 0)
+            logits = torch.full((1, input_ids.shape[1], 9), -10.0)
+            logits[:, :, 5] = 1.0
+            return SimpleNamespace(logits=logits, past_key_values=past_key_values)
+
+    class Event:
+        def record(self, stream):
+            pass
+
+        def synchronize(self):
+            pass
+
+    stream = SimpleNamespace(wait_event=lambda event: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+
+    model = DummyModel()
+    backend = GraphReplayBackend.__new__(GraphReplayBackend)
+    backend._model = lambda: model
+    backend._lock = RLock()
+    backend._event = None
+    backend.closed = False
+    backend.device = torch.device("cpu")
+    backend.widths = (2, 3, 8)
+    backend._stage_bundles = {}
+
+    def fake_call(*, input_ids, past_key_values, cache_position, **kwargs):
+        keys = torch.zeros(1, 1, input_ids.shape[1], 2)
+        past_key_values.update(keys, keys.clone(), 0)
+        logits = torch.full((1, input_ids.shape[1], 9), -10.0)
+        logits[:, :, 5] = 1.0
+        backend._active_verified = True
+        return SimpleNamespace(logits=logits[:, -1, :].clone(), past_key_values=past_key_values)
+
+    monkeypatch.setattr(backend, "_call_stage", fake_call)
+    model._onyx_replay_backend = backend
+
+    all_calls = []
+    original_all = torch.all
+
+    def tracked_all(tensor, *args, **kwargs):
+        all_calls.append(True)
+        return original_all(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "all", tracked_all)
+
+    kv = DynamicCache()
+    kv.update(torch.zeros(1, 1, 2, 2), torch.zeros(1, 1, 2, 2), 0)
+    target = CacheState.from_prefill(kv, torch.device("cpu"))
+    initial = torch.full((1, 9), -10.0)
+    initial[0, 5] = 1.0
+
+    checkpoint = GreedyCheckpoint(model, [8, 8], None, set())
+    checkpoint.seed(target, initial)
+
+    # Speculative extend under inference_mode before first recovery must keep tracking.
+    with torch.inference_mode():
+        target.extend(model, torch.tensor([[5, 5, 5]], dtype=torch.long))
+    assert target.has_unmodified_all_ones_mask() is True
+
+    # First recovery: 3 history tokens via graph chunk, then crop + commit.
+    batch1 = torch.tensor([[5, 4]], dtype=torch.long)
+    logits1 = checkpoint.replay(target, batch1, [5, 5, 5, 5])
+    assert target.has_unmodified_all_ones_mask() is True
+    target.crop(2 + 4)
+    checkpoint.commit(target, batch1, 0, logits1)
+    assert checkpoint.cache.has_unmodified_all_ones_mask() is True
+    assert all_calls == []
+    assert checkpoint.chunked_history_tokens == 3
+    assert checkpoint.graph_replay_fallbacks == 0
+
+    # Second recovery after another inference_mode extend: still zero torch.all calls.
+    with torch.inference_mode():
+        target.extend(model, torch.tensor([[5, 5, 5]], dtype=torch.long))
+    batch2 = torch.tensor([[5, 4]], dtype=torch.long)
+    logits2 = checkpoint.replay(target, batch2, [5] * 8)
+    assert target.has_unmodified_all_ones_mask() is True
+    target.crop(2 + 8)
+    checkpoint.commit(target, batch2, 0, logits2)
+    assert checkpoint.cache.has_unmodified_all_ones_mask() is True
+    assert all_calls == []
+    assert checkpoint.chunked_history_tokens == 6
+    assert checkpoint.graph_replay_fallbacks == 0
+
+    # Mutating the checkpoint's mask (even inside inference_mode) forces torch.all
+    # and rejects graph replay, clearing tracking on target_cache.
+    with torch.inference_mode():
+        checkpoint.cache.attention_mask[0, 0] = 0
+    assert checkpoint.cache.has_unmodified_all_ones_mask() is False
+    checkpoint.replay(target, torch.tensor([[5]], dtype=torch.long), [5] * 12)
+    assert len(all_calls) >= 1
+    assert checkpoint.graph_replay_fallbacks == 1
+    assert target.has_unmodified_all_ones_mask() is False
+
+
+@pytest.mark.parametrize(
+    "probed_widths, expected_strategy, expected_widths, expected_bmm",
+    [
+        (frozenset({2, 3, 8, 16}), "bmm", (2, 3, 8, 16), frozenset({2, 3, 8, 16})),
+        (frozenset({2, 3, 8}), "bmm", (2, 3, 8), frozenset({2, 3, 8})),
+        (frozenset({2, 3}), "stage", (2, 3, 8, 16), frozenset()),
+        (frozenset({2}), "stage", (2, 3, 8, 16), frozenset()),
+        (frozenset(), "stage", (2, 3, 8, 16), frozenset()),
+    ],
+)
+def test_bmm_width_gating_excludes_unqualified_widths(
+    monkeypatch, probed_widths, expected_strategy, expected_widths, expected_bmm
+):
+    from contextlib import nullcontext
+    from onyx_cuda.replay_backend import GraphReplayBackend
+
+    sdpa_seen_widths = []
+    built = []
+    verified_widths = []
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    monkeypatch.setattr(replay_backend_module, "_model_family", lambda model: "qwen3")
+    monkeypatch.setattr(replay_backend_module, "_probe_bmm_widths", lambda model, device, widths: probed_widths)
+
+    def fake_probe_sdpa(model, device, widths, **kwargs):
+        sdpa_seen_widths.append(widths)
+        return False
+
+    monkeypatch.setattr(replay_backend_module, "_probe_sdpa_math_bmm", fake_probe_sdpa)
+    monkeypatch.setattr(replay_backend_module, "_probe_sdpa_zero_copy", fake_probe_sdpa)
+
+    def fake_build_width(self, model, width):
+        use_bmm = width in self._bmm_widths
+        built.append((width, use_bmm))
+        return {"use_bmm": use_bmm}
+
+    def fake_verify(self, model):
+        verified_widths.extend(self.widths)
+
+    monkeypatch.setattr(GraphReplayBackend, "_build_stage_width", fake_build_width)
+    monkeypatch.setattr(GraphReplayBackend, "_verify_bitwise", fake_verify)
+
+    class DummyModel:
+        def parameters(self):
+            return iter([torch.zeros(1)])
+
+    model = DummyModel()
+    backend = GraphReplayBackend(model)
+    assert backend.strategy == expected_strategy
+    assert backend.widths == expected_widths
+    assert backend._bmm_widths == expected_bmm
+    assert sdpa_seen_widths == [expected_widths, expected_widths]
+    assert built == [(w, expected_strategy == "bmm") for w in expected_widths]
+    assert verified_widths == list(expected_widths)
+    if expected_strategy == "bmm":
+        assert all(bundle["use_bmm"] for bundle in backend._stage_bundles.values())
+    else:
+        assert all(not bundle["use_bmm"] for bundle in backend._stage_bundles.values())
+
+
+@pytest.mark.parametrize("bad_width", [None, 16, 8])
+def test_verify_bitwise_checks_all_enabled_widths_including_16(monkeypatch, bad_width):
+    from contextlib import nullcontext
+    from transformers.cache_utils import DynamicCache
+    from onyx_cuda.replay_backend import GraphReplayBackend, _BitwiseVerificationError
+
+    class DummyModel:
+        config = SimpleNamespace(vocab_size=11)
+
+        def __call__(self, *, input_ids, attention_mask, past_key_values, cache_position, use_cache):
+            keys = torch.arange(input_ids.shape[1], dtype=torch.float32).reshape(1, 1, input_ids.shape[1], 1)
+            past_key_values.update(keys, keys + 1, 0)
+            logits = torch.zeros(1, input_ids.shape[1], 11)
+            for i, pos in enumerate(cache_position.tolist()):
+                logits[0, i, pos % 11] = 2.0
+            return SimpleNamespace(logits=logits, past_key_values=past_key_values)
+
+    def fake_prefill(model, prompt):
+        kv = DynamicCache()
+        keys = torch.zeros(1, 1, len(prompt), 1)
+        kv.update(keys, keys.clone(), 0)
+        return SimpleNamespace(past_key_values=kv, token_id=torch.tensor([3]))
+
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(replay_backend_module, "prefill", fake_prefill)
+
+    model = DummyModel()
+    backend = GraphReplayBackend.__new__(GraphReplayBackend)
+    backend.device = torch.device("cpu")
+    backend.widths = (2, 3, 8, 16)
+    seen_widths = []
+
+    def fake_extend(trial, ids):
+        width = ids.shape[1]
+        seen_widths.append(width)
+        rows = [trial.extend(model, ids[:, i:i + 1]) for i in range(width)]
+        out = torch.cat(rows, dim=1)
+        if width == bad_width:
+            out[0, -1, 0] += 1.0
+        return out
+
+    backend.extend = fake_extend
+    if bad_width is None:
+        backend._verify_bitwise(model)
+        assert seen_widths == [2, 3, 8, 16]
+    else:
+        with pytest.raises(_BitwiseVerificationError):
+            backend._verify_bitwise(model)
+        assert bad_width in seen_widths
+
+
+def test_sdpa_probes_cover_long_contexts_up_to_max_graph_context(monkeypatch):
+    from onyx_cuda.replay_backend import (
+        _MAX_GRAPH_CONTEXT,
+        _probe_sdpa_math_bmm,
+        _probe_sdpa_zero_copy,
+        _sdpa_probe_prefix_lengths,
+    )
+
+    prefixes_16 = _sdpa_probe_prefix_lengths((2, 3, 8, 16))
+    assert prefixes_16[-1] + 16 == _MAX_GRAPH_CONTEXT
+    assert any(p >= 4096 for p in prefixes_16)
+    assert any(p % 2 == 1 for p in prefixes_16)
+
+    prefixes_8 = _sdpa_probe_prefix_lengths((2, 3, 8))
+    assert prefixes_8[-1] + 8 == _MAX_GRAPH_CONTEXT
+
+    attn = SimpleNamespace(head_dim=4, scaling=0.5, sliding_window=None, num_key_value_groups=2)
+    fake_model = SimpleNamespace(
+        config=SimpleNamespace(num_attention_heads=2, num_key_value_heads=1, hidden_size=8),
+        model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)]),
+    )
+    monkeypatch.setattr(replay_backend_module, "_model_family", lambda model: "qwen2")
+
+    # Verify both probes actually execute at long contexts (> 128 and up to _MAX_GRAPH_CONTEXT)
+    # and reject a mismatch that only appears at long KV lengths.
+    observed_math_max_end = 0
+    real_sdpa_fwd = replay_backend_module.sdpa_attention_forward
+
+    def fail_long_context(module, q, k, v, attention_mask, **kwargs):
+        nonlocal observed_math_max_end
+        observed_math_max_end = max(observed_math_max_end, k.shape[2])
+        out, weights = real_sdpa_fwd(module, q, k, v, attention_mask, **kwargs)
+        if k.shape[2] >= 2048:
+            out = out + 1.0
+        return out, weights
+
+    def passthrough_sdpa(module, q, k, v, attention_mask, **kwargs):
+        nonlocal observed_math_max_end
+        observed_math_max_end = max(observed_math_max_end, k.shape[2])
+        # Return exact FP32 bmm result on CPU so only the long-context mismatch triggers failure.
+        return real_sdpa_fwd(module, q, k, v, attention_mask, **kwargs)
+
+    # First check zero_copy passes all the way to _MAX_GRAPH_CONTEXT on CPU when identical.
+    monkeypatch.setattr(replay_backend_module, "sdpa_attention_forward", passthrough_sdpa)
+    observed_math_max_end = 0
+    assert _probe_sdpa_zero_copy(fake_model, torch.device("cpu"), (2, 3, 8, 16)) is True
+    assert observed_math_max_end == _MAX_GRAPH_CONTEXT
+
+    # Now inject a mismatch only for KV lengths >= 2048: both probes must reject it.
+    monkeypatch.setattr(replay_backend_module, "sdpa_attention_forward", fail_long_context)
+    observed_math_max_end = 0
+    assert _probe_sdpa_zero_copy(fake_model, torch.device("cpu"), (2, 3, 8, 16)) is False
+    assert observed_math_max_end >= 2048
+
+    # For _probe_sdpa_math_bmm, compute exact reference up to 2048 and diverge at >= 2048.
+    def exact_then_diverge_math(module, q, k, v, attention_mask, **kwargs):
+        nonlocal observed_math_max_end
+        observed_math_max_end = max(observed_math_max_end, k.shape[2])
+        s_root = replay_backend_module.math.sqrt(module.scaling)
+        qf = q[0].float() * s_root
+        kf = k.float().repeat_interleave(2, dim=1)[0].transpose(1, 2) * s_root
+        vf = v.float().repeat_interleave(2, dim=1)[0]
+        w = torch.bmm(qf, kf)
+        p = torch.softmax(w, dim=-1)
+        out = torch.bmm(p, vf).transpose(0, 1).unsqueeze(0).half()
+        if k.shape[2] >= 2048:
+            out = out + 1.0
+        return out, None
+
+    monkeypatch.setattr(replay_backend_module, "sdpa_attention_forward", exact_then_diverge_math)
+    observed_math_max_end = 0
+    assert _probe_sdpa_math_bmm(fake_model, torch.device("cpu"), (2, 3, 8, 16)) is False
+    assert observed_math_max_end >= 2048
 
 
 LIMIT = replay_backend_module._MAX_GRAPH_CONTEXT
@@ -375,13 +749,13 @@ def test_memory_failure_discards_partial_cache_and_keeps_graphs(monkeypatch, wid
     backend = GraphReplayBackend.__new__(GraphReplayBackend)
     backend._lock = RLock(); backend.device = "cpu"; backend._event = None
     backend.closed = False
-    backend._graphs = {"allocated": object()}
+    backend._stage_bundles = {"allocated": object()}
     backend.supports = lambda cache, ids: not backend.closed
     cache = Cache()
     assert backend.extend(cache, torch.full((1, width), 5)) is None
     assert cache.past_key_values.tokens == [8]
     # Only this recovery falls back; later requests keep the graphs.
-    assert not backend.closed and backend._graphs and released == [True]
+    assert not backend.closed and backend._stage_bundles and released == [True]
 
 
 @pytest.mark.gpu
@@ -406,20 +780,28 @@ def test_graph_recovery_exact_concurrent_streams_and_cleanup(monkeypatch, gpu_mo
     backend = pair.target.model._onyx_replay_backend
     assert prepare_replay_backend(pair.target.model)["setup_seconds"] == configuration["setup_seconds"]
     try:
+        if backend.strategy == "bmm":
+            assert set(backend.widths) == set(backend._bmm_widths)
+            assert all(bundle["use_bmm"] for bundle in backend._stage_bundles.values())
+        else:
+            assert backend.widths == (2, 3, 8, 16)
+            assert not backend._bmm_widths
+            assert all(not bundle["use_bmm"] for bundle in backend._stage_bundles.values())
         ids = format_prompt(pair.target.tokenizer, [{"role": "user", "content": "Explain caching."}],
                             enable_thinking=False).token_ids
+        max_w = max(backend.widths)
         with torch.inference_mode():
             initial = prefill(pair.target.model, ids)
             seed = CacheState.from_prefill(initial.past_key_values, initial.logits.device)
             scalar = snapshot_cache(seed)
             token = initial.token_id.item()
             inputs, rows, references = [], [], {}
-            for i in range(8):
+            for i in range(max_w):
                 inputs.append(token)
                 row = scalar.extend(pair.target.model, torch.tensor([[token]], device="cuda"))
                 rows.append(row)
                 token = row[:, -1].argmax(-1).item()
-                if i + 1 in (2, 3, 8):
+                if i + 1 in backend.widths:
                     references[i + 1] = (snapshot_cache(scalar), torch.cat(rows, 1))
 
         def run(width):
@@ -437,10 +819,10 @@ def test_graph_recovery_exact_concurrent_streams_and_cleanup(monkeypatch, gpu_mo
 
         torch.cuda.synchronize()
         with ThreadPoolExecutor(max_workers=2) as executor:
-            assert all(executor.map(run, (8, 2, 3, 8)))
+            assert all(executor.map(run, (max_w, 2, 3, 8)))
         # A later graph replay must not overwrite a previous caller's logits.
         with torch.inference_mode():
-            actual = backend.extend(snapshot_cache(seed), torch.tensor([inputs], device="cuda"))
+            actual = backend.extend(snapshot_cache(seed), torch.tensor([inputs[:8]], device="cuda"))
             saved = actual.clone()
             backend.extend(snapshot_cache(seed), torch.tensor([[inputs[0]] * 8], device="cuda"))
             assert torch.equal(actual, saved)
@@ -477,31 +859,24 @@ def test_graph_recovery_exact_concurrent_streams_and_cleanup(monkeypatch, gpu_mo
             assert backend.extend(cache, initial.token_id.reshape(1, 1).expand(1, 8)) is None
         assert cache.length == length
         assert all(layer.keys.shape[-2] == length for layer in cache.past_key_values.layers)
-        assert not backend.closed and (backend._graphs or backend._stage_bundles)
+        assert not backend.closed and backend._stage_bundles
         # The retained graphs still serve the next recovery.
         assert backend.extend(cache, initial.token_id.reshape(1, 1).expand(1, 8)) is not None
         assert cache.length == length + 8
         del cache, initial
     finally:
         close_replay_backend(pair.target.model)
-    assert backend.closed and not backend._graphs and not backend._stage_bundles
+    assert backend.closed and not backend._stage_bundles
     close_replay_backend(pair.target.model)
     from onyx_cuda.replay_backend import GraphReplayBackend
-    original_build = GraphReplayBackend._build
     original_stage = GraphReplayBackend._build_stage_width
     attempts = []
-    def fail_during_setup(self, module, width):
-        if width == 8:
-            raise RuntimeError("injected graph setup failure")
-        attempts.append(True)
-        original_build(self, module, width)
     def fail_during_stage_setup(self, model, width):
         if width == 8:
             raise RuntimeError("injected graph setup failure")
         attempts.append(True)
         return original_stage(self, model, width)
     with monkeypatch.context() as patch:
-        patch.setattr(GraphReplayBackend, "_build", fail_during_setup)
         patch.setattr(GraphReplayBackend, "_build_stage_width", fail_during_stage_setup)
         with pytest.raises(RuntimeError, match="injected graph setup failure"):
             prepare_replay_backend(pair.target.model)
@@ -527,6 +902,13 @@ def test_graph_recovery_self_qualifies_bitwise_on_qwen2_and_qwen3(model_id, monk
     assert configuration["strategy"] in ("bmm", "stage")
     backend = model._onyx_replay_backend
     try:
+        if backend.strategy == "bmm":
+            assert set(backend.widths) == set(backend._bmm_widths)
+            assert all(bundle["use_bmm"] for bundle in backend._stage_bundles.values())
+        else:
+            assert backend.widths == (2, 3, 8, 16)
+            assert not backend._bmm_widths
+            assert all(not bundle["use_bmm"] for bundle in backend._stage_bundles.values())
         ids = format_prompt(loaded.tokenizer, [{"role": "user", "content": "Explain caching."}],
                             enable_thinking=False).token_ids
         max_w = max(backend.widths)
@@ -582,6 +964,47 @@ def test_graph_recovery_self_qualifies_bitwise_on_qwen2_and_qwen3(model_id, monk
                                      expected_tokens=bad_expected, exact_last=False)
             assert torch.equal(actual2[:, 0, :], expected[:, 0, :])
             assert actual2.argmax(-1)[0].tolist() == expected_ids
+
+            # Verify extend_verified (unconstrained and constrained with TokenMasks)
+            # commits on exact match, rejects on mismatch without mutating cache.
+            from onyx_cuda.masking import TokenMask
+
+            cache3 = snapshot_cache(seed)
+            matched, last_logits = backend.extend_verified(
+                cache3, torch.tensor([inputs[:max_w]], device="cuda"),
+                expected_tokens=expected_ids, exact_last=True, mask_verified=True,
+            )
+            assert matched and torch.equal(last_logits, expected[:, -1, :])
+            assert all(torch.equal(a.keys, b.keys) and torch.equal(a.values, b.values)
+                       for a, b in zip(cache3.past_key_values.layers, reference.past_key_values.layers))
+
+            cache_bad = snapshot_cache(seed)
+            matched_bad, last_bad = backend.extend_verified(
+                cache_bad, torch.tensor([inputs[:max_w]], device="cuda"),
+                expected_tokens=bad_expected, exact_last=False, mask_verified=True,
+            )
+            assert not matched_bad and last_bad is None and cache_bad.length == seed.length
+
+            masks = []
+            for pos, tok in enumerate(expected_ids):
+                blocked = torch.ones(expected.shape[-1], dtype=torch.bool, device="cuda")
+                other = (tok + 1) % expected.shape[-1]
+                blocked[tok] = False
+                if pos % 2 == 0:
+                    blocked[other] = False
+                    masks.append(TokenMask(blocked, 2))
+                else:
+                    masks.append(TokenMask(blocked, 1))
+            cache4 = snapshot_cache(seed)
+            matched_c, last_c = backend.extend_verified(
+                cache4, torch.tensor([inputs[:max_w]], device="cuda"),
+                expected_tokens=expected_ids, exact_last=True,
+                expected_choices=masks, mask_verified=True,
+            )
+            assert matched_c and torch.equal(last_c, expected[:, -1, :])
+            assert all(torch.equal(a.keys, b.keys) and torch.equal(a.values, b.values)
+                       for a, b in zip(cache4.past_key_values.layers, reference.past_key_values.layers))
+            del cache3, cache4, cache_bad, last_logits, last_c, masks
 
         # OOM mid-replay leaves caller cache untouched and keeps graphs reusable.
         original_call = GraphReplayBackend.__call__

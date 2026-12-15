@@ -66,6 +66,27 @@ def test_masked_choices_reuse_masks_and_keep_list_errors():
     assert _grammar_choices(grown, state, [EOS[0], EOS[0]]) == [ord("a"), EOS[0], EOS[0]]
 
 
+def test_masked_choices_reuse_mask_when_dependent_tokens_change():
+    schema = {
+        "type": "object",
+        "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+        "required": ["a", "b"],
+        "additionalProperties": False,
+    }
+    masked = _MaskedGrammar(_constraint(schema), torch.device("cpu"))
+    state = masked.init_state()
+    for byte in b'{"a":"x':
+        state = masked.advance_state(state, byte)
+    in_a = _grammar_choices(masked, state, EOS)
+    for byte in b'","b":"':
+        state = masked.advance_state(state, byte)
+    in_b_first = _grammar_choices(masked, state, EOS)
+    state = masked.advance_state(state, ord("y"))
+    in_b_second = _grammar_choices(masked, state, EOS)
+    assert in_b_first.blocked is not in_a.blocked
+    assert in_b_second.blocked is in_b_first.blocked
+
+
 def _masks(width, sets):
     masks = []
     for valid in sets:

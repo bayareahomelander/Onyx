@@ -112,6 +112,71 @@ and recovery-off). Opt-in `ONYX_REPLAY_BACKEND=off` skipped those recoveries
 for 1.746x aggregate (2.418x code, 2.174x JSON, 2.034x regex, 1.861x changing,
 1.497x prose), with 47/48 exact matches (`comparison` diverged at a 1-ULP tie).
 
+## December 15 batch-1 CUDA speedup verification
+
+Batch 1 unified `bmm` and `stage` graph recovery onto per-layer stage CUDA
+graphs (with `bmm` width gating, full-width end-to-end startup bitwise
+verification including `width=16`, long-context SDPA probing up to
+`_MAX_GRAPH_CONTEXT`, in-place `extend_verified` for unconstrained and
+grammar-constrained history recovery, and `inference_mode`-safe all-ones mask
+tracking), skipped unused `lm_head` projections on draft and non-final prefill
+chunks, added `last_only` and no-clone `extend_token` (with per-step EOS/stop
+checking) on draft graphs, fused verification argmax + ambiguity checking into a
+single `topk(2)` sync, and cached native grammar vocabularies with reusable
+in-place mask buffers.
+
+### Linux RTX 2080 Ti (8B + 0.5B)
+
+On the 22 GiB Linux RTX 2080 Ti (`sm_75`) against the default `Qwen/Qwen3-8B`
+target and `Qwen/Qwen2.5-0.5B-Instruct` draft (`--include-no-recovery`, 1 warmup
++ 3 measured runs):
+
+| Mode | Aggregate speedup over target-only | Parity vs. target-only |
+| --- | ---: | ---: |
+| Fixed gamma 3, draft graphs, scalar recovery (`ONYX_REPLAY_BACKEND=scalar`) | 1.359x | 48 / 48 |
+| Fixed gamma 3, draft graphs, self-qualifying `bmm` graph recovery (default `auto`) | **1.512x** | 48 / 48 |
+| Fixed gamma 3, draft graphs, recovery disabled (`ONYX_REPLAY_BACKEND=off`, opt-in) | **1.747x** | 47 / 48 |
+
+Startup self-qualification verified tiled `bmm` across all four widths
+`(2, 3, 8, 16)` and `_sdpa_mode="fp32_bmm"` up to 6,144 context, cutting `bmm`
+graph setup from 52.2 s to **21.6 s** (2.4x faster; draft graphs 4.8 s) and peak
+allocated VRAM from 17.31 GiB to **17.04 GiB** (16.89 GiB target-only and
+recovery-off). Exact `bmm` graph recovery rose from 1.477x to **1.512x**
+(10.1% latency reduction vs. scalar, up from 8.1%), improving every non-short
+category (`code` 2.414x, `json` 2.200x, `regex` 2.066x, `extraction` 1.831x,
+`text` 1.604x, `changing` 1.432x, `prose` 1.243x) while holding `short` at
+1.113x (1.118x off). All 48 exact outputs matched target-only and December 9
+token for token (`2,592` total tokens, `8,844` proposed, `4,740` accepted /
+53.6%, `15` recoveries across three measured runs, `1,269` chunked history
+tokens, `0` graph fallbacks, `0` leaks). Opt-in `ONYX_REPLAY_BACKEND=off`
+reached 1.747x with 47/48 exact matches (`comparison` diverged at a 1-ULP tie).
+
+### Windows RTX 4050 (1.5B + 0.5B)
+
+On Windows 11 with the 6 GiB RTX 4050 Laptop GPU (`sm_89`) against
+`Qwen/Qwen2.5-1.5B-Instruct` + `Qwen/Qwen2.5-0.5B-Instruct`
+(`--include-no-recovery`, 1 warmup + 3 measured runs, unthrottled clocks):
+
+| Mode | Aggregate speedup over target-only | Parity vs. target-only |
+| --- | ---: | ---: |
+| Fixed gamma 3, draft graphs, scalar recovery (`ONYX_REPLAY_BACKEND=scalar`) | 1.019x | 48 / 48 |
+| Fixed gamma 3, draft graphs, self-qualifying `stage` graph recovery (default `auto`) | **1.235x** | 48 / 48 |
+| Fixed gamma 3, draft graphs, recovery disabled (`ONYX_REPLAY_BACKEND=off`, opt-in) | **1.719x** | 47 / 48 |
+
+Self-qualification selected `strategy: "stage"`, widths `(2, 3, 8, 16)`, and
+`_sdpa_mode="fp32_bmm"` (15.1 s setup; draft graphs 4.5 s; 4.21 GiB peak
+allocated VRAM vs. 4.16 GiB target-only). Exact `stage` graph recovery rose from
+1.151x (`153b433`) to **1.235x** (17.4% latency reduction vs. scalar; `json`
+1.849x, `regex` 1.689x, `extraction` 1.574x, `text` 1.536x, `code` 1.217x,
+`prose` 1.172x, `changing` 1.153x, `short` 0.871x), with 48/48 exact parity
+(`3,697` total tokens, `10,584` proposed, `7,476` accepted / 70.6%, `63`
+recoveries across three measured runs, `4,350` chunked history tokens, `0` graph
+fallbacks, `0` leaks). Opt-in `ONYX_REPLAY_BACKEND=off` measured 1.719x with
+47/48 exact matches (`cache_long` diverged at a 1-ULP tie). Checking EOS/stop
+after each `extend_token` step avoided post-EOS draft steps that had briefly
+dipped `short` to 0.785x-0.800x on 1.5B and 1.045x on 8B during batch-1
+development.
+
 ## Earlier measurements
 
 Earlier on September 28, before draft catch-up steps were folded into the next
@@ -170,7 +235,15 @@ tests, 1,345 non-GPU Python tests, 30/31 GPU tests (including both `gpu_8b`
 release gates; the small-GPU VRAM guard test skipped with 21.04 GiB free),
 `validate_model` (8192 context, 17.97 GiB peak allocated), live Uvicorn API/SSE
 checks (`bmm` and `off`), and the 48-case `Qwen3-8B` benchmark with zero CUDA
-memory leaks.
+memory leaks. On December 15, batch-1 CUDA speedup verification passed all 93
+Rust workspace tests, 1,365 non-GPU Python tests, 29 decoupled RTX 4050 GPU
+tests (`2` `gpu_8b` skipped) plus the 48-case `1.5B + 0.5B` benchmark
+(`1.235x` `stage`, `1.019x` scalar, `1.719x` `off`), and on the Linux RTX 2080
+Ti passed 30/31 GPU tests (including both `gpu_8b` release gates),
+`validate_model` (8192 context, 17.70 GiB peak allocated), `bmm`
+self-qualification across widths `(2, 3, 8, 16)` (21.6 s setup), and the 48-case
+`Qwen3-8B` benchmark (`1.512x` `bmm`, `1.359x` scalar, `1.747x` `off`, 48/48
+exact parity, `0` fallbacks, `0` leaks).
 
 ## Reproducing
 

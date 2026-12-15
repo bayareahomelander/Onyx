@@ -147,6 +147,33 @@ def test_plain_string_positions_reuse_one_scan_id():
     assert len(ids) == 1
 
 
+def test_shared_token_vocabulary_and_fill_blocked_token_mask():
+    raw = _byte_vocabulary()
+    vocab = _rust.TokenVocabulary(raw)
+    assert len(vocab) == len(raw) and vocab.vocab_size() == len(raw)
+    with pytest.raises(ValueError, match="Vocabulary cannot be empty"):
+        _rust.TokenVocabulary([])
+
+    c1 = _rust.GrammarConstraint(vocab)
+    c2 = _rust.GrammarConstraint(raw)
+    c1.compile_regex("ab+")
+    c2.compile_regex("ab+")
+    s1, s2 = c1.init_state(), c2.init_state()
+    scan_id, count, is_match = c1.scan_state(s1)
+    assert (scan_id, count) == c1.scan_valid_tokens(s1)
+    assert is_match is False
+    buf = bytearray(len(raw))
+    eos = len(raw) - 1
+    c1.fill_blocked_token_mask(s1, buf, [eos])
+    expected = c2.blocked_token_mask(s2)
+    expected[eos] = 0
+    assert buf == expected
+    with pytest.raises(ValueError, match="does not match vocabulary size"):
+        c1.fill_blocked_token_mask(s1, bytearray(len(raw) - 1), [])
+    with pytest.raises(ValueError, match="writable"):
+        c1.fill_blocked_token_mask(s1, bytes(len(raw)), [])
+
+
 # Determinizing these takes roughly 0.1 s in a release build.
 SLOW_PATTERN = "(a|b)*a(a|b){%d}"
 

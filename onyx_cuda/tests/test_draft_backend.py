@@ -107,6 +107,12 @@ def test_static_cache_copy_positions_ownership_and_capacity(monkeypatch):
     logits = cache.extend(None, torch.tensor([[5, 6, 7]]))  # A pair, then one token.
     assert replays[1:] == [(2, [3, 4], [255, 256]), (2, [9], [256]), (1, [5, 6], [10, 11]), (1, [7], [12])]
     assert logits.shape == (1, 3, 8) and logits[0, :, 0].tolist() == [10, 11, 12]
+    last = cache.extend(None, torch.tensor([[1, 2]]), last_only=True)
+    assert last.shape == (1, 8) and last[0, 0].item() == 14
+    cache.crop(13)
+    tok = cache.extend_token(None, torch.tensor([[1, 2]]))
+    assert tok.shape == (1,) and tok.item() == 0 and cache.length == 15
+    cache.crop(13)
     with pytest.raises(ValueError, match="between 0 and"):
         cache.crop(14)
     cache.extend(None, torch.zeros((1, 498), dtype=torch.long))
@@ -213,6 +219,10 @@ def test_graph_draft_tracks_eager_draft_with_exact_rollback(record_model_revisio
             cache.crop(len(prompt) + 8)
             again = cache.extend(model, torch.tensor([tokens[8:20]], device="cuda"))[0]
             assert torch.equal(again, rows[8:20])
+            cache.crop(len(prompt) + 8)
+            last_row = cache.extend(model, torch.tensor([tokens[8:10]], device="cuda"), last_only=True)
+            assert last_row.shape == (1, reference.shape[-1])
+            assert torch.equal(last_row, rows[9:10])
             cache.release()
             assert backend.start(prefill(model, prompt).past_key_values, 1025) is None
             replacement = backend.start(prefill(model, prompt).past_key_values, 1024)

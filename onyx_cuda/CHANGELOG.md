@@ -55,6 +55,22 @@
   `--draft-revision`) and a `gpu_8b` marker for default-8B release-gate tests
   on 22+ GiB GPUs, allowing the model-agnostic CUDA suite to run on smaller
   GPUs against a fitting compatible pair.
+- Unified `bmm` and `stage` graph recovery (`GraphReplayBackend`) onto
+  per-layer stage CUDA graphs with `bmm` width gating (requiring core widths
+  `(2, 3, 8)` and enabling `width=16` only where bitwise-exact), full-width
+  end-to-end startup bitwise verification, long-context SDPA probing up to
+  `_MAX_GRAPH_CONTEXT` (`fp32_bmm` / `zero_copy` / `contiguous`), in-place
+  `extend_verified` for both unconstrained and grammar-constrained history
+  recovery, and `torch.inference_mode()`-safe all-ones mask tracking across
+  recoveries.
+- Reduced CUDA decode, verification, and grammar-mask overhead: skipped unused
+  `lm_head` projections on draft and non-final prefill chunks, added
+  `last_only` and no-clone `extend_token` (with per-step EOS/stop checking) on
+  `GraphDraftCache`, fused greedy selection and FP16 ambiguity checking into a
+  single `topk(2)` sync per verification round, cached marshaled native
+  `TokenVocabulary` instances, and added zero-allocation
+  `fill_blocked_token_mask` and stable scan-ID reuse across dependent-token
+  changes in `crates/onyx-grammar` and `onyx_cuda/rust`.
 
 ### Packaging
 
@@ -82,6 +98,21 @@
   `validate_model` (8192 context), live Uvicorn HTTP/SSE checks, draft CUDA
   graphs, and self-qualifying `stage` graph recovery on `Qwen2.5-1.5B-Instruct`
   + `Qwen2.5-0.5B-Instruct` (see `docs/performance.md`).
+- Batch-1 CUDA speedup verification on December 15, 2026 passed all 93 Rust
+  workspace tests (`89` `onyx-grammar`, `2` `onyx_cuda_rust`, `2` `onyx_rust`),
+  both `extension-module` checks, and 1,365 non-GPU Python tests on both
+  machines. On Linux RTX 2080 Ti (22 GiB, `sm_75`), all 30/31 GPU tests
+  (including both `gpu_8b` release gates; small-GPU VRAM guard skipped with
+  21.04 GiB free) and `validate_model` (8192 context, 17.70 GiB peak allocated)
+  passed; `Qwen3-8B` self-qualified as `strategy: "bmm"` across widths
+  `(2, 3, 8, 16)` with `_sdpa_mode="fp32_bmm"` in 21.6 s (down from 52.2 s),
+  reaching 1.512x exact on the 48-case benchmark (1.359x scalar, 1.747x opt-in
+  `off` with 47/48 parity; 48/48 exact parity matching December 9 token for
+  token, 17.04 GiB peak allocated, 0 graph fallbacks, 0 leaks). On Windows 11
+  RTX 4050 (6 GiB, `sm_89`), all 29 decoupled general GPU tests (`2` `gpu_8b`
+  skipped) passed and the 48-case `1.5B + 0.5B` benchmark reached 1.235x exact
+  `stage` (1.019x scalar, 1.719x opt-in `off` with 47/48 parity; 48/48 exact
+  parity, 15.1 s setup, 4.21 GiB peak allocated, 0 fallbacks, 0 leaks).
 
 ## 0.2.0 - 2026-12-07
 

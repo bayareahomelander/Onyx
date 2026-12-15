@@ -1,6 +1,8 @@
 """Tokenizer ID to UTF-8 byte vocabulary mapping."""
 
+from collections import OrderedDict
 import json
+import threading
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -12,6 +14,34 @@ class TokenByteVocabulary(NamedTuple):
     token_bytes: list[bytes]
     special_token_count: int
     empty_token_count: int
+
+
+_native_vocab_lock = threading.Lock()
+_native_vocab_cache: OrderedDict[int, tuple[list[bytes], object]] = OrderedDict()
+_NATIVE_VOCAB_CAPACITY = 4
+
+
+def get_native_vocabulary(vocabulary: TokenByteVocabulary):
+    """Reuse a marshaled Rust TokenVocabulary for the same token_bytes list."""
+    from onyx_cuda import _rust
+
+    token_bytes = vocabulary.token_bytes
+    key = id(token_bytes)
+    with _native_vocab_lock:
+        entry = _native_vocab_cache.get(key)
+        if entry is not None and entry[0] is token_bytes:
+            _native_vocab_cache.move_to_end(key)
+            return entry[1]
+    native = _rust.TokenVocabulary(token_bytes)
+    with _native_vocab_lock:
+        entry = _native_vocab_cache.get(key)
+        if entry is not None and entry[0] is token_bytes:
+            _native_vocab_cache.move_to_end(key)
+            return entry[1]
+        _native_vocab_cache[key] = (token_bytes, native)
+        if len(_native_vocab_cache) > _NATIVE_VOCAB_CAPACITY:
+            _native_vocab_cache.popitem(last=False)
+    return native
 
 
 @lru_cache(maxsize=2)

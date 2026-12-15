@@ -10,6 +10,48 @@ from onyx_cuda.masking import TokenMask, grammar_argmax
 from onyx_cuda.prefill import prefill
 
 
+def select_and_check_unconstrained(logits: torch.Tensor) -> tuple[list[int], list[bool]]:
+    """Select greedy tokens and flag rounding ambiguity in one topk(2) + one sync.
+
+    When a position has an exact tie, topk(2) guarantees gap == 0 <= tolerance,
+    so ambiguity is always flagged before tie-breaking can affect output.
+    """
+    if logits.shape[-1] < 2 or logits.dtype not in (torch.float16, torch.bfloat16):
+        tokens = logits[0].argmax(dim=-1).tolist()
+        return tokens, [False] * len(tokens)
+    top2 = logits[0].topk(2, dim=-1)
+    values = top2.values.float()
+    tolerance = torch.finfo(logits.dtype).eps * values.abs().amax(-1).clamp_min(1)
+    ambiguous = values[:, 0] - values[:, 1] <= tolerance
+    tokens, flags = torch.stack((top2.indices[:, 0], ambiguous.to(torch.long))).tolist()
+    return tokens, [bool(flag) for flag in flags]
+
+
+def select_and_check_masked(
+    logits: torch.Tensor, masks, *, check_ambiguity: bool
+) -> tuple[list[int], list[bool]]:
+    """Apply TokenMasks, select greedy tokens, and check ambiguity in one sync."""
+    count = len(masks)
+    if count == 0:
+        return [], []
+    blocked = torch.stack([mask.blocked for mask in masks])
+    masked = logits[0, :count].masked_fill(blocked, -torch.inf)
+    has_ambiguous_candidate = (
+        check_ambiguity
+        and logits.dtype in (torch.float16, torch.bfloat16)
+        and logits.shape[-1] >= 2
+        and any(len(mask) >= 2 for mask in masks)
+    )
+    if has_ambiguous_candidate:
+        top2 = masked.topk(2, dim=-1)
+        values = top2.values.float()
+        tolerance = torch.finfo(logits.dtype).eps * values.abs().amax(-1).clamp_min(1)
+        ambiguous = values[:, 0] - values[:, 1] <= tolerance
+        tokens, flags = torch.stack((top2.indices[:, 0], ambiguous.to(torch.long))).tolist()
+        return tokens, [bool(flags[i]) and len(masks[i]) >= 2 for i in range(count)]
+    return masked.argmax(dim=-1).tolist(), [False] * count
+
+
 def ambiguous_logits(logits, token_count, choices=None):
     """Check the rounding scale of the two strongest eligible token scores.
 
@@ -144,6 +186,13 @@ class GreedyCheckpoint:
             raise RuntimeError("Canonical cache is not a prefix of generated tokens")
         with torch.inference_mode():
             started = self._start()
+            if self.replay_backend is not None and hasattr(self.cache, "has_unmodified_all_ones_mask"):
+                mask_verified = (
+                    self.cache.has_unmodified_all_ones_mask()
+                    or bool(torch.all(self.cache.attention_mask == 1).item())
+                )
+            else:
+                mask_verified = False
             while consumed < len(generated) - 1:
                 token = generated[consumed]
                 if self._select() != token:
@@ -151,31 +200,97 @@ class GreedyCheckpoint:
                 remaining = len(generated) - 1 - consumed
                 widths = getattr(self.replay_backend, "widths", (2, 3, 8))
                 width = max((w for w in widths if w <= remaining), default=1)
-                if self.constraint is None and self.replay_backend is not None and width > 1:
+                if self.replay_backend is not None and width > 1:
                     # Commit only a checked chunk. A numerical mismatch leaves
-                    # the clean checkpoint intact for the original scalar path.
-                    trial = snapshot_cache(self.cache)
+                    # the clean checkpoint and grammar state intact for scalar recovery.
                     ids = torch.tensor([generated[consumed:consumed + width]], device=batch.device)
                     expected = generated[consumed + 1:consumed + width + 1]
-                    if getattr(self.replay_backend, "supports_expected_tokens", False):
-                        chunk = self.replay_backend.extend(
-                            trial, ids, expected_tokens=expected,
-                            exact_last=(consumed + width == len(generated) - 1),
-                        )
-                    else:
-                        chunk = self.replay_backend.extend(trial, ids)
-                    if chunk is not None and chunk.argmax(-1).flatten().tolist() == expected:
-                        self.cache = trial
-                        self.logits = chunk[:, -1, :].clone()
-                        self.replayed_tokens += width
-                        self.history_tokens += width
-                        self.chunked_history_tokens += width
-                        consumed += width
-                        del trial, chunk
-                        continue
+                    exact_last = consumed + width == len(generated) - 1
+                    trial_states: list[int] = []
+                    chunk_choices = None
+                    try:
+                        if self.constraint is not None:
+                            chunk_choices = []
+                            state = self.state
+                            for step_token in generated[consumed:consumed + width]:
+                                if step_token not in self.eos_token_ids:
+                                    state = self.constraint.advance_state(state, step_token)
+                                    self.live_states.add(state)
+                                    trial_states.append(state)
+                                step_choices = _grammar_choices(
+                                    self.constraint, state, self.eos_token_ids
+                                )
+                                if not step_choices:
+                                    chunk_choices = None
+                                    break
+                                chunk_choices.append(step_choices)
+                        matched = False
+                        last_logits = None
+                        trial = None
+                        if self.constraint is None or chunk_choices is not None:
+                            if hasattr(self.replay_backend, "extend_verified"):
+                                matched, last_logits = self.replay_backend.extend_verified(
+                                    self.cache,
+                                    ids,
+                                    expected_tokens=expected,
+                                    exact_last=exact_last,
+                                    expected_choices=chunk_choices,
+                                    mask_verified=mask_verified,
+                                )
+                            else:
+                                trial = snapshot_cache(self.cache)
+                                if getattr(self.replay_backend, "supports_expected_tokens", False):
+                                    chunk = self.replay_backend.extend(
+                                        trial, ids, expected_tokens=expected,
+                                        exact_last=exact_last,
+                                    )
+                                else:
+                                    chunk = self.replay_backend.extend(trial, ids)
+                                if chunk is not None:
+                                    if chunk_choices is None:
+                                        selected = chunk.argmax(-1).flatten().tolist()
+                                    elif all(
+                                        isinstance(c, TokenMask) and c.blocked.shape[-1] == chunk.shape[-1]
+                                        for c in chunk_choices
+                                    ):
+                                        blocked = torch.stack([c.blocked for c in chunk_choices])
+                                        selected = (
+                                            chunk[0]
+                                            .masked_fill(blocked, -torch.inf)
+                                            .argmax(-1)
+                                            .tolist()
+                                        )
+                                    else:
+                                        selected = [
+                                            grammar_argmax(chunk[:, j, :], chunk_choices[j]).item()
+                                            for j in range(width)
+                                        ]
+                                    if selected == expected:
+                                        matched = True
+                                        last_logits = chunk[:, -1, :].clone()
+                                del chunk
+                        if matched:
+                            if trial is not None:
+                                self.cache = trial
+                            self.logits = last_logits
+                            if trial_states:
+                                old_states = [self.state, *trial_states[:-1]]
+                                self.state = trial_states[-1]
+                                trial_states.clear()
+                                self.constraint.release_states(old_states)
+                                self.live_states.difference_update(old_states)
+                            self.replayed_tokens += width
+                            self.history_tokens += width
+                            self.chunked_history_tokens += width
+                            consumed += width
+                            del trial, last_logits
+                            continue
+                    finally:
+                        if trial_states:
+                            self.constraint.release_states(trial_states)
+                            self.live_states.difference_update(trial_states)
                     self.graph_replay_fallbacks += 1
                     self.replay_backend = None
-                    del trial, chunk
                 self.logits = self.cache.extend(self.model, torch.tensor(
                     [[token]], device=batch.device))[:, -1, :]
                 self._advance_state(token)
@@ -226,6 +341,8 @@ class GreedyCheckpoint:
         target_cache.past_key_values = self.cache.past_key_values
         target_cache.attention_mask = self.cache.attention_mask
         target_cache.cache_position = self.cache.cache_position
+        if hasattr(target_cache, "_sync_all_ones_mask_from"):
+            target_cache._sync_all_ones_mask_from(self.cache)
         return logits
 
     def commit(self, target_cache, batch, accepted, logits):

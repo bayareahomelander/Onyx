@@ -8,7 +8,12 @@ import torch
 from transformers import PreTrainedModel
 
 from onyx_cuda.cache import CacheState
-from onyx_cuda.numerics import GreedyCheckpoint, ambiguous_logits
+from onyx_cuda.numerics import (
+    GreedyCheckpoint,
+    ambiguous_logits,
+    select_and_check_masked,
+    select_and_check_unconstrained,
+)
 from onyx_cuda.generation import (
     AcceptedTokenEvent,
     GenerationFinishedEvent,
@@ -25,9 +30,12 @@ from onyx_cuda.generation import (
     _TextStop,
     generate_token_events,
 )
-from onyx_cuda.masking import grammar_argmax
+from onyx_cuda.masking import TokenMask, grammar_argmax
 from onyx_cuda.prefill import prefill
 from onyx_cuda.vocabulary import TokenByteVocabulary
+
+_default_prefill = prefill
+_default_grammar_argmax = grammar_argmax
 
 if TYPE_CHECKING:
     from onyx_cuda._rust import CompiledGrammar
@@ -41,6 +49,12 @@ class ProposalResult(NamedTuple):
     draft_cache_length_after: int
     # Grammar state after the last proposed token, when it is not EOS.
     grammar_state: int | None = None
+    # Intermediate grammar states after each non-EOS proposed token, reused by
+    # verification for accepted proposals instead of re-advancing.
+    grammar_states: tuple[int, ...] = ()
+    # Selectable token choices computed at each draft position (plus a trailing
+    # entry after the last proposed token when already scanned on a match state).
+    grammar_choices: tuple = ()
 
 
 class VerificationResult(NamedTuple):
@@ -174,24 +188,36 @@ def propose_tokens(
         return ProposalResult([], before, start_length)
 
     proposed: list[int] = []
+    draft_states: list[int] = []
+    draft_choices: list = []
     input_ids = torch.tensor(
         [generated_token_ids[-unconsumed:]],
         device=draft_cache.device,
     )
     draft_grammar_state = grammar_state
     choices = grammar_choices
+    supports_last_only = bool(getattr(draft_cache, "supports_last_only", False))
+    steps = min(gamma, remaining_tokens)
+    use_extend_token = grammar_constraint is None and hasattr(draft_cache, "extend_token")
     with torch.inference_mode():
-        for _ in range(min(gamma, remaining_tokens)):
-            logits = draft_cache.extend(draft_model, input_ids)[:, -1, :]
-            if grammar_constraint is not None:
-                if choices is None:
-                    choices = _timed_grammar_choices(
-                        grammar_constraint, draft_grammar_state, eos_token_ids, mask_times
-                    )
-                token_id = _grammar_token(choices, logits, mask_times)
-                choices = None
+        for _ in range(steps):
+            if use_extend_token:
+                token_id = draft_cache.extend_token(draft_model, input_ids)
             else:
-                token_id = logits.argmax(dim=-1)
+                if supports_last_only:
+                    logits = draft_cache.extend(draft_model, input_ids, last_only=True)
+                else:
+                    logits = draft_cache.extend(draft_model, input_ids)[:, -1, :]
+                if grammar_constraint is not None:
+                    if choices is None:
+                        choices = _timed_grammar_choices(
+                            grammar_constraint, draft_grammar_state, eos_token_ids, mask_times
+                        )
+                    draft_choices.append(choices)
+                    token_id = _grammar_token(choices, logits, mask_times)
+                    choices = None
+                else:
+                    token_id = logits.argmax(dim=-1)
             token = token_id.item()
             proposed.append(token)
             if token in eos_token_ids:
@@ -203,19 +229,30 @@ def propose_tokens(
                     token,
                     live_grammar_states,
                 )
+                draft_states.append(draft_grammar_state)
                 if grammar_constraint.is_match_state(draft_grammar_state):
                     choices = _timed_grammar_choices(
                         grammar_constraint, draft_grammar_state, eos_token_ids, mask_times
                     )
                     if not choices:
+                        draft_choices.append([])
                         break
             if _matched_stop_length(generated_token_ids + proposed, stop_sequences):
                 break
             input_ids = token_id[:, None]
 
+    if grammar_constraint is not None and proposed and choices is not None:
+        draft_choices.append(choices)
     final_state = (draft_grammar_state if grammar_constraint is not None and proposed
                    and proposed[-1] not in eos_token_ids else None)
-    return ProposalResult(proposed, before, draft_cache.length, final_state)
+    return ProposalResult(
+        proposed,
+        before,
+        draft_cache.length,
+        final_state,
+        tuple(draft_states),
+        tuple(draft_choices),
+    )
 
 
 def _verify_proposal(
@@ -248,51 +285,165 @@ def _verify_proposal(
     with torch.inference_mode():
         target_logits = target_cache.extend(target_model, input_ids)
     prefetch = getattr(grammar_constraint, "prefetch", None)
-    if prefetch is not None and proposal.grammar_state is not None:
-        # The draft never scans the state after its last token, which the final
-        # verification position needs. Scanning it now overlaps the target
-        # forward; the verifier's own scan of that state is then a cache hit.
-        started_at = time.perf_counter() if mask_times is not None else None
-        prefetch(proposal.grammar_state)
-        if started_at is not None:
-            mask_times.append(time.perf_counter() - started_at)
+    candidate_choices: list = []
+    bonus_error: ValueError | None = None
+    use_batched_masks = False
+    active_masks: list[TokenMask] = []
+    if grammar_constraint is not None:
+        if grammar_state is None or live_grammar_states is None:
+            raise ValueError("grammar state tracking is required")
+        if proposal.grammar_choices:
+            candidate_choices = list(proposal.grammar_choices)
+        elif grammar_choices is not None:
+            candidate_choices = [grammar_choices]
+        need_bonus_choices = (
+            proposal.grammar_state is not None
+            and len(candidate_choices) == len(proposal.token_ids)
+        )
+        if prefetch is not None and need_bonus_choices:
+            # The draft never scans the state after its last token, which the final
+            # verification position needs. Scanning it now overlaps the target
+            # forward; the verifier's own scan of that state is then a cache hit.
+            started_at = time.perf_counter() if mask_times is not None else None
+            prefetch(proposal.grammar_state)
+            if started_at is not None:
+                mask_times.append(time.perf_counter() - started_at)
+        if not candidate_choices:
+            grammar_choices = _timed_grammar_choices(
+                grammar_constraint, grammar_state, eos_token_ids, mask_times
+            )
+            candidate_choices = [grammar_choices]
+        vocab_width = target_logits.shape[-1]
+        if (
+            grammar_argmax is _default_grammar_argmax
+            and candidate_choices
+            and all(
+                isinstance(item, TokenMask) and item.blocked.shape[-1] == vocab_width
+                for item in candidate_choices
+                if item
+            )
+        ):
+            if need_bonus_choices:
+                try:
+                    bonus = _timed_grammar_choices(
+                        grammar_constraint, proposal.grammar_state, eos_token_ids, mask_times
+                    )
+                except ValueError as error:
+                    bonus_error = error
+                else:
+                    candidate_choices.append(bonus)
+            all_masks_valid = True
+            for item in candidate_choices:
+                if not item:
+                    break
+                if not (isinstance(item, TokenMask) and item.blocked.shape[-1] == vocab_width):
+                    all_masks_valid = False
+                    break
+                active_masks.append(item)
+            use_batched_masks = all_masks_valid
 
     replayed = False
     for attempt in range(2):
         verified_token_ids: list[int]
         verified_grammar_states: list[int] = []
-        position_choices = None
+        newly_created_states: list[int] = []
+        need_guard = (
+            attempt == 0
+            and checkpoint is not None
+            and not checkpoint.disabled
+            and not checkpoint.target_is_canonical
+            and target_logits.dtype in (torch.float16, torch.bfloat16)
+        )
+        is_ambiguous = False
         if grammar_constraint is None:
-            target_token_ids = target_logits.argmax(dim=-1)[0].tolist()
+            if need_guard:
+                target_token_ids, ambiguous_flags = select_and_check_unconstrained(target_logits)
+            else:
+                target_token_ids = target_logits.argmax(dim=-1)[0].tolist()
+                ambiguous_flags = None
             accepted = 0
             for proposed, target in zip(proposal.token_ids, target_token_ids):
                 if proposed != target:
                     break
                 accepted += 1
             verified_token_ids = proposal.token_ids[:accepted] + [target_token_ids[accepted]]
+            if ambiguous_flags is not None:
+                is_ambiguous = any(ambiguous_flags[: len(verified_token_ids)])
+        elif use_batched_masks:
+            accepted = 0
+            verify_grammar_state = grammar_state
+            verified_token_ids = []
+            active_count = min(len(active_masks), target_logits.shape[1])
+            if active_count > 0:
+                if mask_times is not None:
+                    if target_logits.device.type == "cuda":
+                        torch.cuda.synchronize(target_logits.device)
+                    started_at = time.perf_counter()
+                target_token_ids, ambiguous_flags = select_and_check_masked(
+                    target_logits, active_masks[:active_count], check_ambiguity=need_guard
+                )
+                if mask_times is not None:
+                    if target_logits.device.type == "cuda":
+                        torch.cuda.synchronize(target_logits.device)
+                    mask_times.append(time.perf_counter() - started_at)
+            else:
+                target_token_ids, ambiguous_flags = [], []
+            for position in range(len(proposal.token_ids) + 1):
+                if position >= active_count:
+                    if bonus_error is not None and position == len(proposal.token_ids):
+                        if need_guard and any(ambiguous_flags[: len(verified_token_ids)]):
+                            is_ambiguous = True
+                            break
+                        raise bonus_error
+                    break
+                target = target_token_ids[position]
+                verified_token_ids.append(target)
+                proposed = (
+                    proposal.token_ids[position] if position < len(proposal.token_ids) else None
+                )
+                if target in eos_token_ids:
+                    if target == proposed:
+                        accepted += 1
+                    break
+                if target == proposed and position < len(proposal.grammar_states):
+                    verify_grammar_state = proposal.grammar_states[position]
+                    verified_grammar_states.append(verify_grammar_state)
+                    accepted += 1
+                else:
+                    if need_guard and any(ambiguous_flags[: len(verified_token_ids)]):
+                        is_ambiguous = True
+                        break
+                    verify_grammar_state = _advance_grammar_state(
+                        grammar_constraint,
+                        verify_grammar_state,
+                        target,
+                        live_grammar_states,
+                    )
+                    verified_grammar_states.append(verify_grammar_state)
+                    newly_created_states.append(verify_grammar_state)
+                    break
+            if need_guard and not is_ambiguous:
+                is_ambiguous = any(ambiguous_flags[: len(verified_token_ids)])
         else:
-            if grammar_state is None or live_grammar_states is None:
-                raise ValueError("grammar state tracking is required")
             accepted = 0
             verify_grammar_state = grammar_state
             verified_token_ids = []
             position_choices = []
-            choices = grammar_choices
             # The final position selects the correction or bonus token.
             for position in range(len(proposal.token_ids) + 1):
-                if choices is None:
+                if position < len(candidate_choices):
+                    choices = candidate_choices[position]
+                else:
                     choices = _timed_grammar_choices(
                         grammar_constraint, verify_grammar_state, eos_token_ids, mask_times
                     )
-                    if position == 0:
-                        grammar_choices = choices
+                    candidate_choices.append(choices)
                 if not choices:
                     break
                 target = _grammar_token(
                     choices, target_logits[:, position, :], mask_times
                 ).item()
                 position_choices.append(choices)
-                choices = None
                 verified_token_ids.append(target)
                 proposed = (
                     proposal.token_ids[position] if position < len(proposal.token_ids) else None
@@ -302,26 +453,29 @@ def _verify_proposal(
                     if target == proposed:
                         accepted += 1
                     break
-                verify_grammar_state = _advance_grammar_state(
-                    grammar_constraint,
-                    verify_grammar_state,
-                    target,
-                    live_grammar_states,
-                )
-                verified_grammar_states.append(verify_grammar_state)
-                if target != proposed:
-                    break
-                accepted += 1
-                if grammar_constraint.is_match_state(verify_grammar_state):
-                    choices = _timed_grammar_choices(
-                        grammar_constraint, verify_grammar_state, eos_token_ids, mask_times
+                if target == proposed and position < len(proposal.grammar_states):
+                    verify_grammar_state = proposal.grammar_states[position]
+                    verified_grammar_states.append(verify_grammar_state)
+                    accepted += 1
+                else:
+                    verify_grammar_state = _advance_grammar_state(
+                        grammar_constraint,
+                        verify_grammar_state,
+                        target,
+                        live_grammar_states,
                     )
-        if (attempt == 0 and checkpoint is not None and not checkpoint.disabled
-                and not checkpoint.target_is_canonical and ambiguous_logits(
-                    target_logits, len(verified_token_ids), position_choices,
-                )):
+                    verified_grammar_states.append(verify_grammar_state)
+                    newly_created_states.append(verify_grammar_state)
+                    break
+            if need_guard:
+                is_ambiguous = ambiguous_logits(
+                    target_logits, len(verified_token_ids), position_choices
+                )
+        if is_ambiguous:
             if grammar_constraint is not None:
-                _release_grammar_states(grammar_constraint, verified_grammar_states, live_grammar_states)
+                _release_grammar_states(
+                    grammar_constraint, newly_created_states, live_grammar_states
+                )
             target_logits = checkpoint.replay(target_cache, input_ids, generated_token_ids)
             replayed = True
             continue
@@ -360,13 +514,21 @@ def verify_proposal(
 
 
 def _start_draft_cache(draft_model, prompt_token_ids, max_tokens):
-    """Prefill the draft; use its graph backend's static cache when available."""
-    draft_prefill = prefill(draft_model, prompt_token_ids)
+    """Prefill the draft KV cache without computing unused lm_head logits."""
+    if prefill is _default_prefill:
+        draft_prefill = prefill(draft_model, prompt_token_ids, compute_logits=False)
+    else:
+        draft_prefill = prefill(draft_model, prompt_token_ids)
     backend = getattr(draft_model, "_onyx_draft_backend", None)
     cache = (backend.start(draft_prefill.past_key_values, len(prompt_token_ids) + max_tokens)
              if backend is not None else None)
     if cache is None:
-        cache = CacheState.from_prefill(draft_prefill.past_key_values, draft_prefill.logits.device)
+        device = (
+            draft_prefill.logits.device
+            if draft_prefill.logits is not None
+            else next(draft_model.parameters()).device
+        )
+        cache = CacheState.from_prefill(draft_prefill.past_key_values, device)
     return cache
 
 

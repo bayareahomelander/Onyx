@@ -5,7 +5,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from onyx_cuda.numerics import ambiguous_logits
+from onyx_cuda.numerics import (
+    ambiguous_logits,
+    select_and_check_masked,
+    select_and_check_unconstrained,
+)
 
 
 @pytest.mark.parametrize("constrained", [False, True])
@@ -88,6 +92,48 @@ def test_rounding_guard_checks_only_relevant_eligible_tokens():
     assert not ambiguous_logits(logits, 2, [[1], [1]])
     # A permitted EOS near-tied with the grammar's best token is ambiguous.
     assert ambiguous_logits(logits, 2, [[0, 2], [0, 1]])
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fused_select_and_check_matches_argmax_and_ambiguous_logits(dtype):
+    from onyx_cuda.masking import TokenMask
+
+    generator = torch.Generator().manual_seed(11)
+    width = 32
+    for trial in range(100):
+        logits = torch.randn((1, 4, width), generator=generator).to(dtype)
+        if trial % 3 == 0:
+            # Force exact or 1-ULP ties at alternating positions.
+            logits[0, trial % 4, 5] = logits[0, trial % 4, 12]
+        tokens, flags = select_and_check_unconstrained(logits)
+        expected_tokens = logits[0].argmax(dim=-1).tolist()
+        for count in range(1, 5):
+            assert any(flags[:count]) == ambiguous_logits(logits, count)
+            if not any(flags[:count]):
+                assert tokens[:count] == expected_tokens[:count]
+
+        sets = [
+            [7] if pos == 0 else sorted(torch.randperm(width, generator=generator)[: 2 + pos].tolist())
+            for pos in range(4)
+        ]
+        masks = []
+        for valid in sets:
+            blocked = torch.ones(width, dtype=torch.bool)
+            blocked[valid] = False
+            masks.append(TokenMask(blocked, len(valid)))
+        m_tokens, m_flags = select_and_check_masked(logits, masks, check_ambiguity=True)
+        no_guard_tokens, no_guard_flags = select_and_check_masked(logits, masks, check_ambiguity=False)
+        assert no_guard_flags == [False] * 4
+        assert not m_flags[0]  # Single-choice mask can never be ambiguous.
+        for count in range(1, 5):
+            assert any(m_flags[:count]) == ambiguous_logits(logits, count, sets)
+            if not any(m_flags[:count]):
+                assert m_tokens[:count] == no_guard_tokens[:count]
+
+    # Single-token vocab edge case never crashes topk(2).
+    tiny = torch.tensor([[[1.5]]], dtype=dtype)
+    assert select_and_check_unconstrained(tiny) == ([0], [False])
+    assert select_and_check_masked(tiny, [TokenMask(torch.tensor([False]), 1)], check_ambiguity=True) == ([0], [False])
 
 
 @pytest.mark.parametrize("constrained", [False, True])

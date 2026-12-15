@@ -62,6 +62,8 @@ def _unsupported_reason(model):
 class GraphDraftCache:
     """Draft cache interface used by speculation: length, device, extend, crop."""
 
+    supports_last_only = True
+
     def __init__(self, backend, length):
         self._backend = backend
         self._length = length
@@ -75,8 +77,12 @@ class GraphDraftCache:
     def device(self):
         return self._backend.device
 
-    def extend(self, model, input_ids):
-        return self._backend._extend(self, input_ids)
+    def extend(self, model, input_ids, *, last_only: bool = False):
+        return self._backend._extend(self, input_ids, last_only=last_only)
+
+    def extend_token(self, model, input_ids) -> torch.Tensor:
+        """Advance the draft cache and return the greedy next token ID on device."""
+        return self._backend._extend_token(self, input_ids)
 
     def crop(self, length: int) -> None:
         if length < 0 or length > self._length:
@@ -141,6 +147,9 @@ class GraphDraftBackend:
         self._positions = {width: torch.zeros((width,), dtype=torch.long, device=self.device)
                            for width in _WIDTHS}
         self._offsets = {width: torch.arange(width, device=self.device) for width in _WIDTHS}
+        # Width-2 catch-up steps skip row-0 lm_head inside the graph; keep row-0
+        # hidden state so direct callers requesting full-width extend() still get it.
+        self._hidden0 = torch.empty((1, model.config.hidden_size), dtype=torch.float16, device=self.device)
 
     @staticmethod
     def _normalize(hidden, weight):
@@ -190,6 +199,9 @@ class GraphDraftBackend:
             gate = normalized @ mlp.gate_proj.weight.t()
             up = normalized @ mlp.up_proj.weight.t()
             hidden = torch.addmm(hidden, torch.nn.functional.silu(gate) * up, mlp.down_proj.weight.t())
+        if width == 2:
+            self._hidden0.copy_(hidden[0:1])
+            return self._normalize(hidden[1:2], self._final_norm) @ model.lm_head.weight.t()
         return self._normalize(hidden, self._final_norm) @ model.lm_head.weight.t()
 
     def _capture(self):
@@ -249,7 +261,7 @@ class GraphDraftBackend:
             self._owner = weakref.ref(cache)
             return cache
 
-    def _extend(self, cache, input_ids):
+    def _extend(self, cache, input_ids, *, last_only: bool = False):
         with self._lock, torch.cuda.device(self.device), torch.inference_mode():
             if self.closed or self._owner is None or self._owner() is not cache or cache.released:
                 raise RuntimeError("Draft graph cache is no longer active")
@@ -270,11 +282,51 @@ class GraphDraftBackend:
                 self._ids[step].copy_(input_ids[0, offset:offset + step])
                 torch.add(self._offsets[step], position, out=self._positions[step])
                 graph.replay()
-                rows.append(logits.clone())
+                is_last_chunk = offset + step == width
+                if step == 2 and logits.shape[0] == 1:
+                    if not last_only:
+                        row0 = self._normalize(self._hidden0, self._final_norm) @ self._model().lm_head.weight.t()
+                        rows.append(row0)
+                    if not last_only or is_last_chunk:
+                        rows.append(logits.clone())
+                elif last_only:
+                    if is_last_chunk:
+                        rows.append(logits[-1:].clone())
+                else:
+                    rows.append(logits.clone())
                 offset += step
             self._record()
             cache._length += width
+            if last_only:
+                return rows[-1]
             return torch.cat(rows).unsqueeze(0)
+
+    def _extend_token(self, cache, input_ids) -> torch.Tensor:
+        """Replay draft graph(s) and compute argmax directly without cloning logits."""
+        with self._lock, torch.cuda.device(self.device), torch.inference_mode():
+            if self.closed or self._owner is None or self._owner() is not cache or cache.released:
+                raise RuntimeError("Draft graph cache is no longer active")
+            if (input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.shape[1] < 1
+                    or input_ids.device != self.device or input_ids.dtype != torch.long):
+                raise ValueError("draft graph decoding requires one sequence of token IDs on the draft device")
+            width = input_ids.shape[1]
+            if cache.length + width > self.capacity:
+                raise ValueError("draft graph cache capacity exceeded")
+            self._fence()
+            offset = 0
+            logits = None
+            while offset < width:
+                step = 2 if width - offset >= 2 else 1
+                position = cache.length + offset
+                graph, logits = self._graphs[step, (position + step - 1) // _CHUNK + 1]
+                self._ids[step].copy_(input_ids[0, offset:offset + step])
+                torch.add(self._offsets[step], position, out=self._positions[step])
+                graph.replay()
+                offset += step
+            token_id = logits[-1:].argmax(dim=-1)
+            self._record()
+            cache._length += width
+            return token_id
 
     def _release(self, cache):
         with self._lock:
@@ -292,7 +344,7 @@ class GraphDraftBackend:
             self._graphs.clear()
             self._layers = []
             self._cos = self._sin = self._key_positions = self._final_norm = None
-            self._ids = self._positions = self._offsets = None
+            self._ids = self._positions = self._offsets = self._hidden0 = None
             self._event = None
 
 

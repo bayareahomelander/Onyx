@@ -4,13 +4,15 @@
 //! about a second to build and a scan covers the whole vocabulary, and holding
 //! the GIL would stall the server's event loop and every other Python thread.
 
+use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyByteArray;
 
 use onyx_grammar::{
     CompiledGrammar as CoreCompiledGrammar, ConstraintError,
-    GrammarConstraint as CoreGrammarConstraint, DEFAULT_SCAN_CACHE_ENTRIES,
+    GrammarConstraint as CoreGrammarConstraint, TokenVocabulary as CoreTokenVocabulary,
+    DEFAULT_SCAN_CACHE_ENTRIES,
 };
 
 fn constraint_error_to_value_error(error: ConstraintError) -> PyErr {
@@ -66,6 +68,31 @@ impl CompiledGrammar {
     }
 }
 
+/// An immutable token-byte vocabulary shared across `GrammarConstraint`
+/// instances so constrained requests do not re-marshal Python `list[bytes]`.
+#[pyclass(module = "onyx_cuda._rust", frozen)]
+pub struct TokenVocabulary {
+    inner: CoreTokenVocabulary,
+}
+
+#[pymethods]
+impl TokenVocabulary {
+    #[new]
+    fn new(vocabulary: Vec<Vec<u8>>) -> PyResult<Self> {
+        let inner =
+            CoreTokenVocabulary::new(vocabulary).map_err(constraint_error_to_value_error)?;
+        Ok(Self { inner })
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.inner.len()
+    }
+}
+
 #[pyclass(module = "onyx_cuda._rust")]
 pub struct GrammarConstraint {
     inner: CoreGrammarConstraint,
@@ -78,8 +105,16 @@ pub struct GrammarConstraint {
 impl GrammarConstraint {
     #[new]
     #[pyo3(signature = (vocabulary, scan_cache_entries = DEFAULT_SCAN_CACHE_ENTRIES))]
-    fn new(vocabulary: Vec<Vec<u8>>, scan_cache_entries: usize) -> PyResult<Self> {
-        let inner = CoreGrammarConstraint::with_scan_cache(vocabulary, scan_cache_entries)
+    fn new(vocabulary: &Bound<'_, PyAny>, scan_cache_entries: usize) -> PyResult<Self> {
+        if let Ok(vocab) = vocabulary.extract::<PyRef<'_, TokenVocabulary>>() {
+            let inner = CoreGrammarConstraint::with_vocabulary_and_scan_cache(
+                &vocab.inner,
+                scan_cache_entries,
+            );
+            return Ok(Self { inner });
+        }
+        let raw: Vec<Vec<u8>> = vocabulary.extract()?;
+        let inner = CoreGrammarConstraint::with_scan_cache(raw, scan_cache_entries)
             .map_err(constraint_error_to_value_error)?;
         Ok(Self { inner })
     }
@@ -123,7 +158,24 @@ impl GrammarConstraint {
     /// (id, count) of the state's valid tokens; equal ids mean equal sets.
     fn scan_valid_tokens(&mut self, py: Python<'_>, state: u32) -> PyResult<(u64, usize)> {
         let inner = &mut self.inner;
+        if inner.has_cached_scan(state) {
+            return inner
+                .scan_valid_tokens(state)
+                .map_err(constraint_error_to_value_error);
+        }
         py.allow_threads(|| inner.scan_valid_tokens(state))
+            .map_err(constraint_error_to_value_error)
+    }
+
+    /// (id, count, is_match) in one call; equal ids mean equal valid-token sets.
+    fn scan_state(&mut self, py: Python<'_>, state: u32) -> PyResult<(u64, usize, bool)> {
+        let inner = &mut self.inner;
+        if inner.has_cached_scan(state) {
+            return inner
+                .scan_state(state)
+                .map_err(constraint_error_to_value_error);
+        }
+        py.allow_threads(|| inner.scan_state(state))
             .map_err(constraint_error_to_value_error)
     }
 
@@ -134,10 +186,65 @@ impl GrammarConstraint {
         state: u32,
     ) -> PyResult<Bound<'py, PyByteArray>> {
         let inner = &mut self.inner;
-        let mask = py
-            .allow_threads(|| inner.blocked_token_mask(state))
-            .map_err(constraint_error_to_value_error)?;
+        let mask = if inner.has_cached_scan(state) {
+            inner.blocked_token_mask(state)
+        } else {
+            py.allow_threads(|| inner.blocked_token_mask(state))
+        }
+        .map_err(constraint_error_to_value_error)?;
         Ok(PyByteArray::new_bound(py, &mask))
+    }
+
+    /// Write the blocked mask (1 = blocked, 0 = valid or EOS) directly into a
+    /// writable C-contiguous 1-byte buffer (e.g. pinned host memoryview).
+    #[pyo3(signature = (state, buffer, eos_token_ids = Vec::new()))]
+    fn fill_blocked_token_mask(
+        &mut self,
+        py: Python<'_>,
+        state: u32,
+        buffer: &Bound<'_, PyAny>,
+        eos_token_ids: Vec<usize>,
+    ) -> PyResult<()> {
+        let vocab_size = self.inner.vocab_size();
+        let py_buf = PyBuffer::<u8>::get_bound(buffer)?;
+        if py_buf.readonly() {
+            return Err(PyValueError::new_err("Mask buffer must be writable"));
+        }
+        if !py_buf.is_c_contiguous() || py_buf.item_size() != 1 {
+            return Err(PyValueError::new_err(
+                "Mask buffer must be a C-contiguous 1-byte buffer",
+            ));
+        }
+        if py_buf.len_bytes() != vocab_size {
+            return Err(PyValueError::new_err(format!(
+                "Mask buffer length {} does not match vocabulary size {}",
+                py_buf.len_bytes(),
+                vocab_size
+            )));
+        }
+        if self.inner.has_cached_scan(state) {
+            // SAFETY: GIL is held, buffer is writable, C-contiguous, 1-byte items,
+            // and `py_buf` keeps the underlying Python buffer pinned for this scope.
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(py_buf.buf_ptr() as *mut u8, vocab_size) };
+            self.inner
+                .fill_blocked_token_mask(state, slice, &eos_token_ids)
+                .map_err(constraint_error_to_value_error)?;
+            return Ok(());
+        }
+        let inner = &mut self.inner;
+        let tmp = py
+            .allow_threads(|| {
+                let mut mask = vec![1u8; vocab_size];
+                inner.fill_blocked_token_mask(state, &mut mask, &eos_token_ids)?;
+                Ok::<Vec<u8>, ConstraintError>(mask)
+            })
+            .map_err(constraint_error_to_value_error)?;
+        // SAFETY: Same invariants as above; GIL is reacquired before writing.
+        let slice =
+            unsafe { std::slice::from_raw_parts_mut(py_buf.buf_ptr() as *mut u8, vocab_size) };
+        slice.copy_from_slice(&tmp);
+        Ok(())
     }
 
     fn is_match_state(&self, state: u32) -> PyResult<bool> {
@@ -204,6 +311,7 @@ fn validate_json_output(
 #[pymodule]
 fn _rust(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<CompiledGrammar>()?;
+    module.add_class::<TokenVocabulary>()?;
     module.add_class::<GrammarConstraint>()?;
     module.add_function(wrap_pyfunction!(validate_json_schema, module)?)?;
     module.add_function(wrap_pyfunction!(validate_json_output, module)?)?;
@@ -213,6 +321,7 @@ fn _rust(module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyo3::types::PyList;
 
     fn with_python<T>(test: impl FnOnce(Python<'_>) -> T) -> T {
         pyo3::prepare_freethreaded_python();
@@ -227,17 +336,22 @@ mod tests {
                 validate_json_output(py, r#"{"type":"integer"}"#, " 42 ", false).unwrap(),
                 "42"
             );
-            let mut constraint = GrammarConstraint::new(
-                vec![b"a".to_vec(), b"b".to_vec()],
-                DEFAULT_SCAN_CACHE_ENTRIES,
-            )
-            .unwrap();
+            let py_vocab = PyList::new_bound(py, [b"a".as_slice(), b"b".as_slice()]);
+            let mut constraint =
+                GrammarConstraint::new(py_vocab.as_any(), DEFAULT_SCAN_CACHE_ENTRIES).unwrap();
             assert_eq!(constraint.vocab_size(), 2);
             constraint.compile_regex(py, "ab").unwrap();
             let s0 = constraint.init_state().unwrap();
             assert_eq!(constraint.get_valid_token_ids(py, s0).unwrap(), vec![0]);
             assert_eq!(constraint.scan_valid_tokens(py, s0).unwrap().1, 1);
+            assert_eq!(constraint.scan_state(py, s0).unwrap().1, 1);
+            assert!(!constraint.scan_state(py, s0).unwrap().2);
             assert_eq!(constraint.blocked_token_mask(py, s0).unwrap().to_vec(), vec![0, 1]);
+            let buf = PyByteArray::new_bound(py, &[0u8; 2]);
+            constraint
+                .fill_blocked_token_mask(py, s0, buf.as_any(), vec![1])
+                .unwrap();
+            assert_eq!(buf.to_vec(), vec![0, 0]);
             let s1 = constraint.advance_state(s0, 0).unwrap();
             let s2 = constraint.advance_state(s1, 1).unwrap();
             assert!(constraint.is_match_state(s2).unwrap());
@@ -246,17 +360,26 @@ mod tests {
     }
 
     #[test]
-    fn compiled_grammar_installs_and_output_skips_schema_checks() {
+    fn compiled_grammar_and_shared_vocabulary_install_cleanly() {
         with_python(|py| {
             let schema = r#"{"type":"string","pattern":"^a+$","maxLength":2}"#;
             let grammar = Py::new(py, CompiledGrammar::json_schema(py, schema).unwrap()).unwrap();
             assert_eq!(grammar.get().kind(), "json_schema");
             assert_eq!(grammar.get().source(), schema);
-            let mut constraint =
-                GrammarConstraint::new(vec![b"\"".to_vec(), b"a".to_vec()], 0).unwrap();
+            let vocab =
+                Py::new(py, TokenVocabulary::new(vec![b"\"".to_vec(), b"a".to_vec()]).unwrap())
+                    .unwrap();
+            assert_eq!(vocab.get().__len__(), 2);
+            assert_eq!(vocab.get().vocab_size(), 2);
+            let mut constraint = GrammarConstraint::new(vocab.bind(py).as_any(), 0).unwrap();
             constraint.install_grammar(grammar.borrow(py));
             let state = constraint.init_state().unwrap();
             assert_eq!(constraint.get_valid_token_ids(py, state).unwrap(), vec![0]);
+            let buf = PyByteArray::new_bound(py, &[0u8; 2]);
+            constraint
+                .fill_blocked_token_mask(py, state, buf.as_any(), vec![])
+                .unwrap();
+            assert_eq!(buf.to_vec(), vec![0, 1]);
 
             assert_eq!(validate_json_output(py, schema, r#""aa""#, true).unwrap(), r#""aa""#);
             assert!(validate_json_output(py, schema, r#""aaa""#, true).is_err());

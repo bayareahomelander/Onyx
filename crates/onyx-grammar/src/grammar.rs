@@ -11,6 +11,42 @@ use crate::regex_engine::{CompiledRegex, RegexEngine};
 /// (13-18 in the measured long-text JSON cases); an entry is a vocabulary bitset.
 pub const DEFAULT_SCAN_CACHE_ENTRIES: usize = 256;
 
+/// Maximum distinct `changed` dependent-token override combinations cached per
+/// base `ScanEntry` for stable scan ID reuse.
+const MAX_VARIANTS_PER_SCAN_ENTRY: usize = 64;
+
+/// Shared immutable token-byte vocabulary reusable across `GrammarConstraint`
+/// instances without copying or re-marshaling per request.
+#[derive(Clone)]
+pub struct TokenVocabulary {
+    tokens: Arc<Vec<Vec<u8>>>,
+}
+
+impl TokenVocabulary {
+    pub fn new(vocabulary: Vec<Vec<u8>>) -> Result<Self, ConstraintError> {
+        if vocabulary.is_empty() {
+            return Err(ConstraintError::InvalidState(
+                "Vocabulary cannot be empty".into(),
+            ));
+        }
+        Ok(Self {
+            tokens: Arc::new(vocabulary),
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    pub(crate) fn as_arc(&self) -> &Arc<Vec<Vec<u8>>> {
+        &self.tokens
+    }
+}
+
 /// One vocabulary scan. `dependent` lists tokens whose validity also depends on
 /// state outside the scan key, with their validity when scanned.
 struct ScanEntry {
@@ -28,6 +64,7 @@ impl ScanEntry {
 
 /// A cached entry plus rechecked tokens that now differ from it. The id names
 /// the exact token set, so callers may cache masks derived from it.
+#[derive(Clone)]
 struct Scan {
     id: u64,
     entry: Arc<ScanEntry>,
@@ -64,14 +101,51 @@ impl Scan {
         ids
     }
 
-    /// One byte per token: 1 where the token is not selectable.
-    fn blocked_mask(&self, vocab_size: usize) -> Vec<u8> {
-        let mut mask: Vec<u8> = (0..vocab_size)
-            .map(|token| u8::from(!self.entry.contains(token)))
-            .collect();
+    /// Fill a caller-owned byte buffer with 1 where a token is not selectable
+    /// and 0 where it is selectable (including any caller-permitted EOS tokens).
+    fn fill_blocked_mask(
+        &self,
+        mask: &mut [u8],
+        eos_token_ids: &[usize],
+    ) -> Result<(), ConstraintError> {
+        let vocab_size = mask.len();
+        mask.fill(1);
+        for (word_index, &word) in self.entry.bits.iter().enumerate() {
+            let mut bits = word;
+            if bits == 0 {
+                continue;
+            }
+            let base = word_index * 64;
+            if bits == u64::MAX && base + 64 <= vocab_size {
+                mask[base..base + 64].fill(0);
+                continue;
+            }
+            while bits != 0 {
+                let token = base + bits.trailing_zeros() as usize;
+                mask[token] = 0;
+                bits &= bits - 1;
+            }
+        }
         for &(token, valid) in &self.changed {
             mask[token] = u8::from(!valid);
         }
+        for &eos in eos_token_ids {
+            if eos >= vocab_size {
+                return Err(ConstraintError::InvalidTokenId {
+                    token_id: eos,
+                    vocab_size,
+                });
+            }
+            mask[eos] = 0;
+        }
+        Ok(())
+    }
+
+    /// One byte per token: 1 where the token is not selectable.
+    fn blocked_mask(&self, vocab_size: usize) -> Vec<u8> {
+        let mut mask = vec![1u8; vocab_size];
+        self.fill_blocked_mask(&mut mask, &[])
+            .expect("empty eos_token_ids cannot fail bounds check");
         mask
     }
 }
@@ -99,19 +173,30 @@ impl CompiledGrammar {
 // constraint to another thread and shares compiled grammars between threads.
 const _: () = {
     const fn thread_safe<T: Send + Sync>() {}
+    thread_safe::<TokenVocabulary>();
     thread_safe::<GrammarConstraint>();
     thread_safe::<CompiledGrammar>();
 };
+
+struct StateEntry {
+    engine: Box<dyn ConstraintEngine>,
+    // Immutable engines can reuse their resolved scan across consecutive calls
+    // (e.g. prefetch -> scan_state -> fill_blocked_token_mask) without rescanning.
+    cached_scan: Option<Scan>,
+}
 
 pub struct GrammarConstraint {
     // Shared with every installed engine rather than copied per compilation.
     vocabulary: Arc<Vec<Vec<u8>>>,
     initial_engine: Option<Box<dyn ConstraintEngine>>,
-    states: HashMap<u32, Box<dyn ConstraintEngine>>,
+    states: HashMap<u32, StateEntry>,
     next_state_id: u32,
     scan_capacity: usize,
     scans: HashMap<ScanKey, Arc<ScanEntry>>,
     scan_order: VecDeque<ScanKey>,
+    // Maps base ScanEntry.id -> (changed dependent-token overrides -> stable scan id)
+    // so repeated states with identical non-empty overrides reuse the same GPU mask.
+    scan_variants: HashMap<u64, HashMap<Vec<(usize, bool)>, u64>>,
     next_scan_id: u64,
 }
 
@@ -125,9 +210,12 @@ impl GrammarConstraint {
     }
 
     fn state_engine(&self, state: u32) -> Result<&dyn ConstraintEngine, ConstraintError> {
-        self.states.get(&state).map(Box::as_ref).ok_or_else(|| {
-            ConstraintError::InvalidState(format!("Unknown grammar state handle: {state}"))
-        })
+        self.states
+            .get(&state)
+            .map(|entry| entry.engine.as_ref())
+            .ok_or_else(|| {
+                ConstraintError::InvalidState(format!("Unknown grammar state handle: {state}"))
+            })
     }
 
     fn insert_state(&mut self, engine: Box<dyn ConstraintEngine>) -> Result<u32, ConstraintError> {
@@ -135,7 +223,13 @@ impl GrammarConstraint {
         self.next_state_id = self.next_state_id.checked_add(1).ok_or_else(|| {
             ConstraintError::InvalidState("Grammar state handle counter overflowed".into())
         })?;
-        self.states.insert(state_id, engine);
+        self.states.insert(
+            state_id,
+            StateEntry {
+                engine,
+                cached_scan: None,
+            },
+        );
         Ok(state_id)
     }
 
@@ -145,6 +239,7 @@ impl GrammarConstraint {
         self.next_state_id = 1;
         self.scans.clear();
         self.scan_order.clear();
+        self.scan_variants.clear();
     }
 
     pub fn new(vocabulary: Vec<Vec<u8>>) -> Result<Self, ConstraintError> {
@@ -156,22 +251,29 @@ impl GrammarConstraint {
         vocabulary: Vec<Vec<u8>>,
         scan_capacity: usize,
     ) -> Result<Self, ConstraintError> {
-        if vocabulary.is_empty() {
-            return Err(ConstraintError::InvalidState(
-                "Vocabulary cannot be empty".into(),
-            ));
-        }
+        let vocab = TokenVocabulary::new(vocabulary)?;
+        Ok(Self::with_vocabulary_and_scan_cache(&vocab, scan_capacity))
+    }
 
-        Ok(Self {
-            vocabulary: Arc::new(vocabulary),
+    pub fn from_vocabulary(vocabulary: &TokenVocabulary) -> Self {
+        Self::with_vocabulary_and_scan_cache(vocabulary, DEFAULT_SCAN_CACHE_ENTRIES)
+    }
+
+    pub fn with_vocabulary_and_scan_cache(
+        vocabulary: &TokenVocabulary,
+        scan_capacity: usize,
+    ) -> Self {
+        Self {
+            vocabulary: Arc::clone(vocabulary.as_arc()),
             initial_engine: None,
             states: HashMap::new(),
             next_state_id: 1,
             scan_capacity,
             scans: HashMap::new(),
             scan_order: VecDeque::new(),
+            scan_variants: HashMap::new(),
             next_scan_id: 1,
-        })
+        }
     }
 
     pub fn compile_regex(&mut self, pattern: &str) -> Result<(), ConstraintError> {
@@ -215,13 +317,30 @@ impl GrammarConstraint {
         self.insert_state(engine)
     }
 
+    /// Whether `state` already holds a resolved scan (for fast GIL-held checks).
+    pub fn has_cached_scan(&self, state: u32) -> bool {
+        self.states
+            .get(&state)
+            .is_some_and(|entry| entry.cached_scan.is_some())
+    }
+
     /// Scan through the cache; a hit rechecks only its output-dependent tokens.
     fn scan(&mut self, state: u32) -> Result<Scan, ConstraintError> {
-        let engine = self.states.get(&state).map(Box::as_ref).ok_or_else(|| {
-            ConstraintError::InvalidState(format!("Unknown grammar state handle: {state}"))
-        })?;
+        if let Some(cached) = self
+            .states
+            .get(&state)
+            .ok_or_else(|| {
+                ConstraintError::InvalidState(format!("Unknown grammar state handle: {state}"))
+            })?
+            .cached_scan
+            .as_ref()
+        {
+            return Ok(cached.clone());
+        }
+
+        let engine = self.states.get(&state).unwrap().engine.as_ref();
         let key = if self.scan_capacity > 0 { engine.scan_key() } else { None };
-        if let Some(entry) = key.as_ref().and_then(|key| self.scans.get(key)) {
+        let resolved = if let Some(entry) = key.as_ref().and_then(|key| self.scans.get(key)) {
             let entry = Arc::clone(entry);
             let changed: Vec<(usize, bool)> = entry
                 .dependent
@@ -234,39 +353,61 @@ impl GrammarConstraint {
             let id = if changed.is_empty() {
                 entry.id
             } else {
-                self.next_scan_id += 1;
-                self.next_scan_id - 1
-            };
-            return Ok(Scan { id, entry, changed });
-        }
-
-        let (valid, dependent) = engine.scan();
-        let mut bits = vec![0u64; self.vocabulary.len().div_ceil(64)];
-        for &token in &valid {
-            bits[token / 64] |= 1 << (token % 64);
-        }
-        let mut entry = ScanEntry {
-            id: self.next_scan_id,
-            bits,
-            count: valid.len(),
-            dependent: Vec::new(),
-        };
-        entry.dependent = dependent
-            .into_iter()
-            .map(|token| (token, entry.contains(token)))
-            .collect();
-        self.next_scan_id += 1;
-        let entry = Arc::new(entry);
-        if let Some(key) = key {
-            if self.scans.len() >= self.scan_capacity {
-                if let Some(oldest) = self.scan_order.pop_front() {
-                    self.scans.remove(&oldest);
+                let variants = self.scan_variants.entry(entry.id).or_default();
+                if let Some(&variant_id) = variants.get(&changed) {
+                    variant_id
+                } else {
+                    let variant_id = self.next_scan_id;
+                    self.next_scan_id += 1;
+                    if variants.len() < MAX_VARIANTS_PER_SCAN_ENTRY {
+                        variants.insert(changed.clone(), variant_id);
+                    }
+                    variant_id
                 }
+            };
+            Scan { id, entry, changed }
+        } else {
+            let (valid, dependent) = engine.scan();
+            let mut bits = vec![0u64; self.vocabulary.len().div_ceil(64)];
+            for &token in &valid {
+                bits[token / 64] |= 1 << (token % 64);
             }
-            self.scans.insert(key.clone(), Arc::clone(&entry));
-            self.scan_order.push_back(key);
+            let mut entry = ScanEntry {
+                id: self.next_scan_id,
+                bits,
+                count: valid.len(),
+                dependent: Vec::new(),
+            };
+            entry.dependent = dependent
+                .into_iter()
+                .map(|token| (token, entry.contains(token)))
+                .collect();
+            self.next_scan_id += 1;
+            let entry = Arc::new(entry);
+            if let Some(key) = key {
+                if self.scans.len() >= self.scan_capacity {
+                    if let Some(oldest) = self.scan_order.pop_front() {
+                        if let Some(evicted) = self.scans.remove(&oldest) {
+                            self.scan_variants.remove(&evicted.id);
+                        }
+                    }
+                }
+                self.scans.insert(key.clone(), Arc::clone(&entry));
+                self.scan_order.push_back(key);
+            }
+            Scan {
+                id: entry.id,
+                entry,
+                changed: Vec::new(),
+            }
+        };
+
+        if self.scan_capacity > 0 {
+            if let Some(state_entry) = self.states.get_mut(&state) {
+                state_entry.cached_scan = Some(resolved.clone());
+            }
         }
-        Ok(Scan { id: entry.id, entry, changed: Vec::new() })
+        Ok(resolved)
     }
 
     pub fn get_valid_token_ids(&mut self, state: u32) -> Result<Vec<usize>, ConstraintError> {
@@ -279,9 +420,35 @@ impl GrammarConstraint {
         Ok((scan.id, scan.count()))
     }
 
+    /// Combined `(scan_id, valid_count, is_match)` lookup for one state handle.
+    pub fn scan_state(&mut self, state: u32) -> Result<(u64, usize, bool), ConstraintError> {
+        let scan = self.scan(state)?;
+        let is_match = self.state_engine(state)?.is_finished();
+        Ok((scan.id, scan.count(), is_match))
+    }
+
     pub fn blocked_token_mask(&mut self, state: u32) -> Result<Vec<u8>, ConstraintError> {
         let vocab_size = self.vocabulary.len();
         Ok(self.scan(state)?.blocked_mask(vocab_size))
+    }
+
+    /// Fill `out` directly with the blocked mask (1 = blocked, 0 = valid or EOS).
+    pub fn fill_blocked_token_mask(
+        &mut self,
+        state: u32,
+        out: &mut [u8],
+        eos_token_ids: &[usize],
+    ) -> Result<(), ConstraintError> {
+        let vocab_size = self.vocabulary.len();
+        if out.len() != vocab_size {
+            return Err(ConstraintError::InvalidState(format!(
+                "Mask buffer length {} does not match vocabulary size {}",
+                out.len(),
+                vocab_size
+            )));
+        }
+        let scan = self.scan(state)?;
+        scan.fill_blocked_mask(out, eos_token_ids)
     }
 
     pub fn is_match_state(&self, state: u32) -> Result<bool, ConstraintError> {
@@ -574,6 +741,73 @@ mod tests {
         // recheck agrees, so every position reuses the first scan.
         assert_eq!(ids.len(), 6);
         assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    }
+
+    #[test]
+    fn changed_dependent_tokens_reuse_stable_scan_id() {
+        // First string ("a") cannot close the object because required "b" is missing;
+        // second string ("b") hits the same ScanKey with non-empty `changed` because
+        // `"}` becomes valid. Every position in "b" must share one stable scan id.
+        let schema = r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"],"additionalProperties":false}"#;
+        let (mut constraint, mut state) = compiled(256, schema, true);
+        let mut ids_in_a = Vec::new();
+        let mut ids_in_b = Vec::new();
+        let prefix_a = br#"{"a":"xyz"#;
+        let middle = br#"","b":""#;
+        let suffix_b = br#"uvwxy"#;
+        for (index, &byte) in prefix_a.iter().enumerate() {
+            state = constraint.advance_state(state, byte as usize).unwrap();
+            if index >= 5 {
+                let (id, count, is_match) = constraint.scan_state(state).unwrap();
+                assert!(!is_match);
+                assert!(count > 0);
+                ids_in_a.push(id);
+            }
+        }
+        for &byte in middle {
+            state = constraint.advance_state(state, byte as usize).unwrap();
+        }
+        for &byte in suffix_b {
+            state = constraint.advance_state(state, byte as usize).unwrap();
+            let (id, _, _) = constraint.scan_state(state).unwrap();
+            ids_in_b.push(id);
+            // Calling again on the same state must return the exact same id.
+            assert_eq!(constraint.scan_valid_tokens(state).unwrap().0, id);
+        }
+        assert!(ids_in_a.iter().all(|id| *id == ids_in_a[0]), "{ids_in_a:?}");
+        assert!(ids_in_b.iter().all(|id| *id == ids_in_b[0]), "{ids_in_b:?}");
+        assert_ne!(ids_in_a[0], ids_in_b[0]);
+    }
+
+    #[test]
+    fn token_vocabulary_shares_across_constraints_and_fills_mask_with_eos() {
+        let vocab = TokenVocabulary::new(make_test_vocab()).unwrap();
+        assert_eq!(vocab.len(), 10);
+        assert!(!vocab.is_empty());
+        assert!(TokenVocabulary::new(Vec::new()).is_err());
+
+        let mut c1 = GrammarConstraint::from_vocabulary(&vocab);
+        let mut c2 = GrammarConstraint::with_vocabulary_and_scan_cache(&vocab, 16);
+        c1.compile_regex("The").unwrap();
+        c2.compile_regex("The").unwrap();
+        let s1 = c1.init_state().unwrap();
+        let s2 = c2.init_state().unwrap();
+        assert!(!c1.has_cached_scan(s1));
+        let (id, count, is_match) = c1.scan_state(s1).unwrap();
+        assert!(c1.has_cached_scan(s1));
+        assert_eq!(count, 1);
+        assert!(!is_match);
+        assert_eq!(c1.scan_valid_tokens(s1).unwrap(), (id, count));
+
+        let mut buf = vec![0u8; vocab.len()];
+        c1.fill_blocked_token_mask(s1, &mut buf, &[9]).unwrap();
+        let mut expected = c2.blocked_token_mask(s2).unwrap();
+        expected[9] = 0;
+        assert_eq!(buf, expected);
+
+        let mut wrong_len = vec![0u8; vocab.len() - 1];
+        assert!(c1.fill_blocked_token_mask(s1, &mut wrong_len, &[]).is_err());
+        assert!(c1.fill_blocked_token_mask(s1, &mut buf, &[10]).is_err());
     }
 
     #[test]
