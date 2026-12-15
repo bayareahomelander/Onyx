@@ -32,13 +32,27 @@ class TokenMask:
     blocked is True where a token is not selectable. count equals the length
     of the equivalent ID list, so emptiness and the numerical guard behave as
     for lists; iterating yields the IDs but synchronizes with the device.
+    For small token sets, valid_ids caches the selectable IDs on device so
+    sparse draft lm_head projections can avoid full-vocabulary GEMVs, and
+    single_token stores the unique legal token ID when count == 1.
     """
 
-    __slots__ = ("blocked", "count")
+    __slots__ = ("blocked", "count", "valid_ids", "single_token", "valid_set")
 
-    def __init__(self, blocked: torch.Tensor, count: int):
+    def __init__(
+        self,
+        blocked: torch.Tensor,
+        count: int,
+        *,
+        valid_ids: torch.Tensor | None = None,
+        single_token: int | None = None,
+        valid_set: frozenset[int] | None = None,
+    ):
         self.blocked = blocked
         self.count = count
+        self.valid_ids = valid_ids
+        self.single_token = single_token
+        self.valid_set = valid_set
 
     def __len__(self) -> int:
         return self.count

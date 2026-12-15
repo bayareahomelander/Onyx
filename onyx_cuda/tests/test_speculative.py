@@ -1182,3 +1182,253 @@ def test_real_speculation_matches_target_oracle_and_rejects_cleanly(gpu_model_se
 
     print(f"speculative_oracle_token_ids={oracle_ids}")
     print(f"rejected_replay_max_abs_differences={max_replay_differences}")
+
+
+def test_zero_lag_confidence_stopping_extends_and_cuts_off():
+    class ProbCache:
+        device = torch.device("cpu")
+        supports_token_list = True
+
+        def __init__(self, script):
+            self._script = list(script)
+            self.length = 4
+            self.calls = []
+
+        def extend_token_and_prob(self, model, input_ids):
+            self.calls.append(list(input_ids))
+            self.length += len(input_ids)
+            return self._script.pop(0)
+
+    # High-confidence span drafts past gamma=3 up to max_gamma=6, stopping once cum_prob < 0.35.
+    cache = ProbCache([(2, 0.95), (3, 0.95), (4, 0.95), (5, 0.95), (6, 0.30), (7, 0.99)])
+    proposal = propose_tokens(
+        object(),
+        cache,
+        [1],
+        gamma=3,
+        remaining_tokens=10,
+        eos_token_ids=15,
+        confidence_threshold=0.35,
+        max_gamma=6,
+    )
+    # 0.95^4 * 0.30 = 0.244 < 0.35 -> stops after proposing token 6 without drafting token 7.
+    assert proposal.token_ids == [2, 3, 4, 5, 6]
+    assert len(cache.calls) == 5
+
+    # Uncertain first token stops immediately after 1 draft step.
+    low_cache = ProbCache([(2, 0.20), (3, 0.99), (4, 0.99)])
+    low = propose_tokens(
+        object(),
+        low_cache,
+        [1],
+        gamma=3,
+        remaining_tokens=10,
+        eos_token_ids=15,
+        confidence_threshold=0.35,
+        max_gamma=10,
+    )
+    assert low.token_ids == [2]
+    assert len(low_cache.calls) == 1
+
+
+def test_grammar_forced_token_skipping_defers_draft_and_omits_terminal(monkeypatch):
+    from onyx_cuda.masking import TokenMask
+    import onyx_cuda.speculative as speculative_module
+
+    def cpu_grammar_argmax(logits, valid):
+        masked = torch.full_like(logits, -torch.inf)
+        masked[..., valid] = logits[..., valid]
+        return masked.argmax(dim=-1)
+
+    monkeypatch.setattr(speculative_module, "grammar_argmax", cpu_grammar_argmax)
+
+    class ForcedGrammar:
+        """State 0 -> forced token 2 -> state 1 (choices [3, 4]) -> state 2 (forced token 5) -> state 3 (complete)."""
+
+        def __init__(self):
+            self.live = {0}
+
+        def init_state(self):
+            return 0
+
+        def get_valid_token_ids(self, state):
+            return {0: [2], 1: [3, 4], 2: [5], 3: []}[state]
+
+        def is_match_state(self, state):
+            return state == 3
+
+        def advance_state(self, state, token_id):
+            nxt = state + 1
+            self.live.add(nxt)
+            return nxt
+
+        def release_states(self, states):
+            self.live.difference_update(states)
+
+    # First test: forced token 2 skips draft forward; next non-forced step consumes [1, 2] together;
+    # final forced token 5 completes grammar with zero draft forward and is omitted from verify_tokens.
+    draft_calls = []
+
+    class RecordingDraftCache(ScriptedCache):
+        def extend(self, model, input_ids):
+            draft_calls.append(input_ids[0].tolist())
+            return super().extend(model, input_ids)
+
+    grammar = ForcedGrammar()
+    live = {0}
+    draft_cache = RecordingDraftCache([0, 3])
+    proposal = propose_tokens(
+        object(),
+        draft_cache,
+        [1],
+        gamma=4,
+        remaining_tokens=10,
+        eos_token_ids=[15],
+        grammar_constraint=grammar,
+        grammar_state=0,
+        live_grammar_states=live,
+    )
+    assert proposal.token_ids == [2, 3, 5]
+    # Forced tokens 2 and 5 never ran a draft forward; the single forward consumed [1, 2] together.
+    assert draft_calls == [[1, 2]]
+    assert draft_cache.length == 6  # start 4 + [1, 2]
+
+    # Verification omits terminal token 5 (verify_tokens=[1, 2, 3] instead of [1, 2, 3, 5]),
+    # leaving target_cache.length == before + 3 so token 5 stays outside KV.
+    target_cache = ScriptedCache([2, 3, 5])
+    target_cache.length = 10
+    verified, _states = speculative_module._verify_proposal(
+        draft_cache,
+        object(),
+        target_cache,
+        1,
+        proposal,
+        grammar_constraint=grammar,
+        grammar_state=0,
+        live_grammar_states=live,
+        eos_token_ids=[15],
+    )
+    assert verified == VerificationResult([2, 3, 5], 3)
+    assert target_cache.inputs == [1, 2, 3]
+    assert target_cache.length == 13
+
+    # Also test single-token forced grammar completion (len(proposal)==1): verify_tokens=[current] only.
+    single_live = {2}
+    single_draft = RecordingDraftCache([])
+    draft_calls.clear()
+    single_prop = propose_tokens(
+        object(),
+        single_draft,
+        [3],
+        gamma=3,
+        remaining_tokens=5,
+        eos_token_ids=[15],
+        grammar_constraint=grammar,
+        grammar_state=2,
+        live_grammar_states=single_live,
+    )
+    assert single_prop.token_ids == [5] and draft_calls == []
+    single_target = ScriptedCache([5])
+    single_target.length = 12
+    single_verified, _ = speculative_module._verify_proposal(
+        single_draft,
+        object(),
+        single_target,
+        3,
+        single_prop,
+        grammar_constraint=grammar,
+        grammar_state=2,
+        live_grammar_states=single_live,
+        eos_token_ids=[15],
+    )
+    assert single_verified == VerificationResult([5], 1)
+    assert single_target.inputs == [3]
+    assert single_target.length == 13
+
+    # Verify TokenMask.single_token fast path is recognized by _forced_token_id.
+    blocked = torch.ones(8, dtype=torch.bool)
+    blocked[6] = False
+    assert speculative_module._forced_token_id(TokenMask(blocked, 1, single_token=6)) == 6
+
+
+def test_max_tokens_two_skips_draft_prefill_and_speculation(monkeypatch):
+    import onyx_cuda.speculative as speculative_module
+
+    prefill_models = []
+    target_model = SimpleNamespace(role="target")
+    draft_model = SimpleNamespace(role="draft")
+    target_cache = ScriptedCache([7, 9])
+
+    def fake_prefill(model, prompt_token_ids, **kwargs):
+        prefill_models.append(model.role)
+        logits = torch.full((1, 16), -1.0)
+        logits[0, 3] = 5.0
+        return SimpleNamespace(logits=logits, past_key_values=target_cache, token_id=torch.tensor([3]))
+
+    monkeypatch.setattr(speculative_module, "prefill", fake_prefill)
+    monkeypatch.setattr(
+        speculative_module.CacheState, "from_prefill", classmethod(lambda cls, cache, device: cache)
+    )
+    result = generate_speculative(
+        draft_model, target_model, [0, 1, 2, 3], max_tokens=2, gamma=3, eos_token_ids=[15]
+    )
+    assert result.token_ids == [3, 7]
+    assert result.finish_reason == "length"
+    assert prefill_models == ["target"]  # Draft prefill was skipped completely.
+    assert result.speculation.speculative_iteration_count == 0
+    assert target_cache.inputs == [3]
+    assert target_cache.length == 5  # prompt(4) + len(generated)(2) - 1
+
+
+def test_ngram_index_and_pre_draft_prompt_lookup_unconstrained_and_grammar():
+    import onyx_cuda.speculative as speculative_module
+
+    # Prompt contains repeating 5-gram [10, 11, 12, 13, 14] followed by [20, 21, 22].
+    idx = speculative_module._NgramIndex([10, 11, 12, 13, 14, 20, 21, 22, 99, 10, 11, 12, 13, 14])
+    assert idx.lookup(min_n=5, max_k=4) == [20, 21, 22, 99]
+    assert idx.lookup(min_n=6, max_k=4) == []
+    idx.extend([20, 21])
+    assert idx.lookup(min_n=5, max_k=3) == [22, 99, 10]
+
+    # Pre-draft lookup proposes directly with 0 draft forwards.
+    draft_cache = ScriptedCache([1, 2, 3])
+    proposal = propose_tokens(
+        object(),
+        draft_cache,
+        [10, 11, 12, 13, 14],
+        gamma=3,
+        remaining_tokens=10,
+        eos_token_ids=[15],
+        ngram_index=speculative_module._NgramIndex([10, 11, 12, 13, 14, 20, 21, 22, 10, 11, 12, 13, 14]),
+    )
+    assert proposal.token_ids == [20, 21, 22]
+    assert draft_cache.inputs == []  # Zero draft forwards!
+    assert proposal.draft_cache_length_after == 4
+
+    # Under a grammar constraint, lookup truncates at the first illegal token.
+    class LookupGrammar:
+        def get_valid_token_ids(self, state):
+            return {0: [20], 1: [21], 2: [99]}[state]
+
+        def is_match_state(self, state):
+            return False
+
+        def advance_state(self, state, token_id):
+            return state + 1
+
+    live = {0}
+    g_draft = ScriptedCache([1, 2, 3])
+    g_prop = propose_tokens(
+        object(),
+        g_draft,
+        [10, 11, 12, 13, 14],
+        gamma=3,
+        remaining_tokens=10,
+        eos_token_ids=[15],
+        grammar_constraint=LookupGrammar(),
+        grammar_state=0,
+        live_grammar_states=live,
+        ngram_index=speculative_module._NgramIndex([10, 11, 12, 13, 14, 20, 21, 22, 10, 11, 12, 13, 14]),
+    )
+    assert g_prop.token_ids == [20, 21]  # Stopped before illegal token 22.
+    assert g_draft.inputs == []

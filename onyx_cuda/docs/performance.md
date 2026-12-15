@@ -177,6 +177,153 @@ after each `extend_token` step avoided post-EOS draft steps that had briefly
 dipped `short` to 0.785x-0.800x on 1.5B and 1.045x on 8B during batch-1
 development.
 
+## December 15 batch-2 CUDA speedup verification
+
+Batch 2 added three groups of optimizations while preserving 48/48 exact greedy
+parity and keeping public defaults (`DEFAULT_DRAFT_MODEL`, `DEFAULT_GAMMA`,
+`REMOVED_SETTINGS`) unchanged:
+
+1. **Draft graph generalization & fused kernels (`draft_backend.py`,
+   `_draft_triton.py`)**: Extended `GraphDraftBackend` to `Qwen3ForCausalLM`
+   (supporting `Qwen/Qwen3-0.6B` with VRAM-aware static KV capacity so 8,192
+   context fits inside 22 GiB alongside `Qwen3-8B`), added optional fused QKV
+   projection copies without mutating model weights, added Linux Triton fused
+   kernels captured inside CUDA graphs (fused RMSNorm+QKV, QK-norm+RoPE+KV
+   write, split-K GQA decode + vectorized reduction, fused `o_proj`+residual,
+   fused RMSNorm+Gate/Up+SiLU\*up, and graphed fused `lm_head` argmax+max-prob
+   reduction without materializing full logits) with transparent pure-PyTorch
+   fallback on Windows, added sparse `lm_head` projection on tight grammar
+   states (`<= 512` valid tokens), and added a pinned-memory short-sequence fast
+   path. On the RTX 2080 Ti, `Qwen2.5-0.5B-Instruct` draft step time dropped
+   from 4.13 ms to **2.43–2.56 ms** (`1.79 ms` body + `0.50 ms` graphed
+   `lm_head` stats, 71%–90% of HBM bandwidth); `Qwen3-0.6B` dropped from
+   6.13 ms pure-PyTorch to **3.28 ms**.
+2. **Zero-lag drafting (`speculative.py`, `masking.py`, `generation.py`,
+   `numerics.py`)**: Added cumulative draft-confidence stopping (`threshold=0.35`,
+   `max_gamma=23`, empirically verified optimal on both GPUs across
+   `0.15–0.50`), `max_tokens <= 2` speculation skipping (zero draft prefill),
+   grammar forced-token skipping with deferred draft KV catch-up and trailing
+   terminal omission (skipping the final target forward when a forced token
+   completes the grammar), an O(1) incremental `_NgramIndex` for high-precision
+   pre-draft prompt lookup (`min_n=5`, grammar-checked when constrained), and
+   `confirmed_prefix` proposal chunking in `GreedyCheckpoint.replay()`.
+3. **Bitwise-exact replay optimization (`replay_backend.py`)**: Replaced
+   full per-token RMSNorm loops inside `GraphReplayBackend` with bitwise-exact
+   `_hybrid_norm` (per-token `mean(-1)` with batched cast/square/rsqrt/scale),
+   adopted adaptive `_tiled_linear` L2 tiling (`tile=128` for `in_features >
+   4096`, `256` otherwise), and expanded FP32 `bmm` SDPA views without
+   `repeat_interleave`, cutting `Qwen3-8B` `w=16` replay from 290.4 ms to
+   ~239 ms while keeping `max_diff == 0.0`.
+
+### Linux RTX 2080 Ti (8B + 0.5B, default pair)
+
+On the 22 GiB Linux RTX 2080 Ti (`sm_75`) against `Qwen/Qwen3-8B` +
+`Qwen/Qwen2.5-0.5B-Instruct` (`--include-no-recovery`, 1 warmup + 3 measured
+runs, `validation/speedups_2080ti_8b_20261215_batch2.json`):
+
+| Mode | Aggregate speedup over target-only | Parity vs. target-only |
+| --- | ---: | ---: |
+| Fixed gamma 3, draft graphs, scalar recovery (`ONYX_REPLAY_BACKEND=scalar`) | 1.679x | 48 / 48 |
+| Fixed gamma 3, draft graphs, self-qualifying `bmm` graph recovery (default `auto`) | **1.969x** | 48 / 48 |
+| Fixed gamma 3, draft graphs, recovery disabled (`ONYX_REPLAY_BACKEND=off`, opt-in) | **2.335x** | 47 / 48 |
+
+Every workload category improved substantially over batch 1 (`eda5c84`), with
+zero regressions and **zero long cases slower than target-only** (only five
+2–5 token short/boolean cases remain slightly slower):
+
+| Category | Batch 1 `bmm` | Batch 2 `bmm` | Batch 2 scalar | Batch 2 `off` |
+| --- | ---: | ---: | ---: | ---: |
+| Code | 2.414x | **4.698x** | 4.706x | 4.723x |
+| JSON | 2.200x | **3.863x** | 3.834x | 3.850x |
+| Regex | 2.066x | **3.494x** | 3.474x | 3.465x |
+| Extraction | 1.831x | **2.437x** | 2.430x | 2.437x |
+| Text | 1.604x | **1.969x** | 1.956x | 1.975x |
+| Changing | 1.432x | **1.944x** | 1.496x | 2.644x |
+| Prose | 1.243x | **1.464x** | 1.221x | 1.793x |
+| Short | 1.113x | **1.142x** | 1.137x | 1.147x |
+| **All 48 cases** | **1.512x** | **1.969x** | **1.679x** | **2.335x** |
+
+All 48 exact outputs matched target-only, batch 1, and December 9 token for
+token (`2,592` total tokens, `8,901` proposed, `5,409` accepted / 60.8%, `2,349`
+speculative iterations across three measured runs, `18` recoveries, `1,287`
+chunked history tokens, `0` graph fallbacks, `0` leaks). Peak allocated VRAM
+held at **17.04 GiB** (`16.90 GiB` target-only and `off`), with `22.9 s` `bmm`
+replay setup and `5.2 s` draft setup (`8192` capacity). Opt-in
+`ONYX_REPLAY_BACKEND=off` rose from 1.747x to **2.335x** with 47/48 parity
+(`comparison` diverged at a 1-ULP tie). In 1-rep ablations from the `eda5c84`
+baseline (`1.512x`), kernel + replay optimizations alone (fixed gamma 3) lifted
+exact speedup to `1.679x`, and adding confidence stopping + forced-token
+skipping + pre-draft lookup lifted it to `1.972x` (`1.969x` median of 3).
+
+### Linux RTX 2080 Ti paired `Qwen3-0.6B` draft comparison
+
+Running the identical 3-rep benchmark with `ONYX_DRAFT_MODEL=Qwen/Qwen3-0.6B`
+(`validation/speedups_2080ti_8b_qwen3_0p6b_20261215_batch2.json`) confirmed
+`Qwen3ForCausalLM` draft graph support with 48/48 exact parity and zero
+fallbacks:
+
+| Draft model (on `Qwen3-8B`) | Exact `bmm` | Scalar | Opt-in `off` | Peak VRAM | Draft capacity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `Qwen/Qwen2.5-0.5B-Instruct` (default) | **1.969x** | 1.679x | **2.335x** | **17.04 GiB** | **8,192** |
+| `Qwen/Qwen3-0.6B` | **1.974x** | **1.686x** | 2.318x | 17.80 GiB | 4,608 |
+
+`Qwen3-0.6B` cut verification rounds from `2,349` to `2,127` (`5,634 / 9,996`
+accepted, `15` recoveries, `1,260` chunked history tokens, `0` fallbacks,
+`3.3 s` draft setup) and edged `0.5B` in exact mode (`1.974x` vs. `1.969x`;
+`short` `1.192x`, `prose` `1.484x`, `extraction` `2.525x`, `regex` `3.606x`),
+while trailing slightly in `code` (`4.456x` vs. `4.698x`), `json` (`3.595x` vs.
+`3.863x`), recovery-off (`2.318x` vs. `2.335x`), peak VRAM (`+0.76 GiB`), and
+static draft graph capacity (`4,608` vs. `8,192` under the 512 MiB / `free//6`
+VRAM cap). Both drafts passed 8,192-context `validate_model` within 22 GiB
+(`17.71 GiB` peak allocated for `0.5B`, `18.46 GiB` for `Qwen3-0.6B`, `0.0` max
+replay diff). `DEFAULT_DRAFT_MODEL` remains `Qwen/Qwen2.5-0.5B-Instruct`.
+
+### Canonical `bmm` verification and rejected candidates
+
+- **Canonical `bmm` target verification (`sm_75`)**: Measured bitwise-exact
+  across widths `(2..32)`, but `w=4` took `86.35 ms` vs. `33.41 ms` eager
+  (`2.58x` slower) because tiled `bmm` executes `w` independent `M=1` GEMVs
+  rather than one Tensor-Core GEMM. Not adopted; eager verification plus
+  margin-guarded exact `bmm` recovery remains far faster.
+- **Other ablated & rejected ideas**: `F.rms_norm` and contiguous SDPA in draft
+  graphs, fused Gate+Up weight copies, a custom Triton `down_proj` residual
+  kernel (regressed `2.56 ms -> 2.67 ms` vs. cuBLAS `addmm`), append-only
+  `min_n=3` prompt lookup (diluted acceptance and added a recovery), batched
+  RMSNorm/QK-norm or batched `M=1` FP32 `bmm` SDPA in `GraphReplayBackend`
+  (broke 36-layer bitwise parity on `Qwen3-8B`), pre-allocated shared `var_buf`
+  in `_hybrid_norm` (WAR graph serialization), L2-tiled `_loop_exact_linear` on
+  `sm_89` (broke bitwise parity), and confidence thresholds below or above
+  `0.35`.
+
+### Windows RTX 4050 (1.5B + 0.5B)
+
+On Windows 11 with the 6 GiB RTX 4050 Laptop GPU (`sm_89`) against
+`Qwen/Qwen2.5-1.5B-Instruct` + `Qwen/Qwen2.5-0.5B-Instruct`
+(`--include-no-recovery`, 1 warmup + 3 measured runs,
+`validation/speedups_rtx4050_1p5b_20261215_batch2.json`):
+
+| Mode | Aggregate speedup over target-only | Parity vs. target-only |
+| --- | ---: | ---: |
+| Fixed gamma 3, draft graphs, scalar recovery (`ONYX_REPLAY_BACKEND=scalar`) | 1.030x | 48 / 48 |
+| Fixed gamma 3, draft graphs, self-qualifying `stage` graph recovery (default `auto`) | **1.283x** | 48 / 48 |
+| Fixed gamma 3, draft graphs, recovery disabled (`ONYX_REPLAY_BACKEND=off`, opt-in) | **1.855x** | 47 / 48 |
+
+Exact `stage` graph recovery rose from 1.235x (batch 1) to **1.283x** (`19.7%`
+latency reduction vs. scalar, up from `17.4%`; `15.6 s` replay setup, `4.6 s`
+draft setup, `4.22 GiB` peak allocated vs. `4.17 GiB` target-only), and opt-in
+`off` rose from 1.719x to **1.855x** (`47/48` parity; `cache_long` diverged at
+a 1-ULP tie). Six of eight categories gained strongly (`json` `1.849x -> 2.482x`,
+`regex` `1.689x -> 2.216x`, `changing` `1.153x -> 1.289x`, `code`
+`1.217x -> 1.289x`, `extraction` `1.574x -> 1.655x`, `text`
+`1.536x -> 1.626x`), while `prose` `stage` moved `1.172x -> 1.130x` as one
+recovery shifted earlier onto `queue`/`story` (total recoveries unchanged at
+`63` across three reps, `4,641` chunked history tokens, `0` fallbacks, while
+`prose` `off` rose `1.459x -> 1.524x`) and `short` moved `0.871x -> 0.810x`
+(`+38 ms` across all 8 short prompts combined, `0.835x` `off`). All 48 exact
+outputs matched target-only token for token (`3,697` total tokens, `12,861`
+proposed, `8,586` accepted / 66.8%, `2,481` iterations down from `3,579`, `0`
+fallbacks, `0` leaks).
+
 ## Earlier measurements
 
 Earlier on September 28, before draft catch-up steps were folded into the next
@@ -243,7 +390,19 @@ Ti passed 30/31 GPU tests (including both `gpu_8b` release gates),
 `validate_model` (8192 context, 17.70 GiB peak allocated), `bmm`
 self-qualification across widths `(2, 3, 8, 16)` (21.6 s setup), and the 48-case
 `Qwen3-8B` benchmark (`1.512x` `bmm`, `1.359x` scalar, `1.747x` `off`, 48/48
-exact parity, `0` fallbacks, `0` leaks).
+exact parity, `0` fallbacks, `0` leaks). Batch-2 CUDA speedup verification on
+December 15 passed all 93 Rust workspace tests (`89` `onyx-grammar`, `2`
+`onyx_cuda_rust`, `2` `onyx_rust`), `cargo check --workspace`, and 1,373 non-GPU
+Python tests on both machines; on Windows 11 RTX 4050 passed all 30 decoupled
+general GPU tests (`2` `gpu_8b` skipped) and the 48-case `1.5B + 0.5B`
+benchmark (`1.283x` `stage`, `1.030x` scalar, `1.855x` `off`, 48/48 exact
+parity, `0` fallbacks, `0` leaks); and on Linux RTX 2080 Ti passed 31/32 GPU
+tests (including both `gpu_8b` release gates; small-GPU VRAM guard skipped),
+both 8,192-context `validate_model` runs (`17.71 GiB` peak allocated for `0.5B`,
+`18.46 GiB` for `Qwen3-0.6B`, `0.0` max replay diff), and both paired 48-case
+`Qwen3-8B` benchmarks (`1.969x` `bmm` / `2.335x` `off` with `0.5B`, and
+`1.974x` `bmm` / `2.318x` `off` with `Qwen3-0.6B`, 48/48 exact parity, `0`
+fallbacks, `0` leaks).
 
 ## Reproducing
 

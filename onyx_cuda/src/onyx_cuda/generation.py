@@ -229,12 +229,13 @@ class _MaskedGrammar:
 
     _MASK_CAPACITY = 32
     _STAGING_SLOTS = 4
+    _SPARSE_VALID_ID_LIMIT = 512
 
     def __init__(self, constraint, device: torch.device):
         self._constraint = constraint
         self._device = device
         self._vocab_size = constraint.vocab_size()
-        self._masks: dict[tuple, torch.Tensor] = {}
+        self._masks: dict[tuple, tuple[torch.Tensor, torch.Tensor | None, int | None, frozenset[int] | None]] = {}
         self._staging: list[_PinnedMaskSlot] = []
         self._staging_cursor = 0
 
@@ -287,13 +288,28 @@ class _MaskedGrammar:
             # A repeated EOS counts twice in the list form; a mask cannot.
             return [*self._constraint.get_valid_token_ids(grammar_state), *eos]
         key = (scan_id, eos)
-        blocked = self._masks.pop(key, None)
-        if blocked is None:
+        entry = self._masks.pop(key, None)
+        total = count + len(eos)
+        if entry is None:
             blocked = self._upload_mask(grammar_state, eos)
+            valid_ids = None
+            single_token = None
+            valid_set = None
+            if total <= self._SPARSE_VALID_ID_LIMIT:
+                ids = self._constraint.get_valid_token_ids(grammar_state)
+                all_ids = [*ids, *eos]
+                if len(all_ids) == 1:
+                    single_token = all_ids[0]
+                valid_ids = torch.tensor(all_ids, dtype=torch.long, device=self._device)
+                valid_set = frozenset(all_ids)
+            entry = (blocked, valid_ids, single_token, valid_set)
             if len(self._masks) >= self._MASK_CAPACITY:
                 del self._masks[next(iter(self._masks))]
-        self._masks[key] = blocked
-        return TokenMask(blocked, count + len(eos))
+        self._masks[key] = entry
+        blocked, valid_ids, single_token, valid_set = entry
+        return TokenMask(
+            blocked, total, valid_ids=valid_ids, single_token=single_token, valid_set=valid_set
+        )
 
     def prefetch(self, grammar_state: int) -> None:
         """Fill the engine's scan cache now, typically while the GPU is busy."""

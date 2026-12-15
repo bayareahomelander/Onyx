@@ -24,7 +24,7 @@ def test_backend_selection_and_unsupported_model(monkeypatch):
         resolve_draft_backend("automatic")
     model = SimpleNamespace()
     configuration = prepare_draft_backend(model)
-    assert configuration["active"] == "eager" and "Qwen2.5-0.5B" in configuration["reason"]
+    assert configuration["active"] == "eager" and "Qwen2 or Qwen3" in configuration["reason"]
     assert not hasattr(model, "_onyx_draft_backend")
     assert prepare_draft_backend(None, "eager")["active"] == "eager"
     close_draft_backend(model)
@@ -284,3 +284,146 @@ def test_speculation_with_graph_draft_matches_target_only(gpu_model_selection):
     finally:
         del backend.start
         close_draft_backend(pair.draft.model)
+
+
+def test_resolve_capacity_caps_to_vram_and_handles_tight_memory(monkeypatch):
+    config = SimpleNamespace(
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=128,
+        hidden_size=1024,
+        num_hidden_layers=28,
+    )
+    model = SimpleNamespace(config=config, parameters=lambda: iter([torch.zeros(1)]))
+    # On CPU, _resolve_capacity aligns up to _CHUNK without capping.
+    assert draft_backend._resolve_capacity(model, 1000, torch.device("cpu")) == 1024
+
+    # On CUDA, 28 layers * 8 kv_heads * 128 * 2 * 2 = 114,688 bytes/token (~112 KiB/tok).
+    # With 1.2 GiB free -> budget = min(512 MiB, 200 MiB) = 200 MiB -> floor(200 MiB / 114688 / 256) * 256 = 1792.
+    fake_cuda = SimpleNamespace(type="cuda")
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (1200 * 1024 * 1024, 22 * 1024**3))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    capped = draft_backend._resolve_capacity(model, 8192, fake_cuda)
+    assert capped == 1792
+
+    # When free VRAM cannot hold even one 256-token chunk, prepare_draft_backend stays eager cleanly.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (10 * 1024 * 1024, 22 * 1024**3))
+    monkeypatch.setattr(draft_backend, "_unsupported_reason", lambda _m: None)
+    cuda_param = SimpleNamespace(device=fake_cuda)
+    tight_model = SimpleNamespace(config=config, parameters=lambda: iter([cuda_param]))
+    status = prepare_draft_backend(tight_model, "graph", capacity=8192)
+    assert status["active"] == "eager"
+    assert "VRAM" in status["reason"]
+
+
+def test_extend_token_and_prob_and_sparse_grammar_token_on_cpu_backend(monkeypatch):
+    from onyx_cuda.masking import TokenMask
+
+    backend, replays = _cpu_backend(monkeypatch)
+    backend._lm_head_external = True
+    backend._cpu_ids = None
+    backend._head_prob_graphs = {}
+    # Identity lm_head so hidden rows equal logits directly: token 3 = 5.0, token 1 = 1.0, others = -4.0.
+    lm_head = SimpleNamespace(weight=torch.eye(8, dtype=torch.float32), bias=None)
+    fake_model = SimpleNamespace(lm_head=lm_head)
+    backend._model = lambda: fake_model
+    backend._logits_out = torch.empty((1, 8), dtype=torch.float32)
+    row_logits = torch.tensor([[-4.0, 1.0, -4.0, 5.0, -4.0, -4.0, -4.0, -4.0]], dtype=torch.float32)
+    for key, (graph, out) in list(backend._graphs.items()):
+        width, _chunks = key
+        def make_replay(buf, w):
+            def replay():
+                buf.copy_(row_logits.expand(w, -1))
+            return replay
+        graph.replay = make_replay(out, width)
+    keys = torch.zeros((1, 2, 10, 4), dtype=torch.float16)
+    kv = DynamicCache()
+    kv.update(keys, keys, 0)
+    cache = backend.start(kv, 256)
+    assert cache is not None
+    tok, prob = cache.extend_token_and_prob(fake_model, [7])
+    assert tok == 3 and 0.95 < prob < 1.0 and cache.length == 11
+    # Sparse lm_head selection over {1, 2} picks token 1 with high probability without dense masking.
+    blocked = torch.ones(8, dtype=torch.bool)
+    blocked[[1, 2]] = False
+    mask = TokenMask(blocked, 2, valid_ids=torch.tensor([1, 2], dtype=torch.long), valid_set=frozenset({1, 2}))
+    gtok, gprob = cache.extend_grammar_token(fake_model, [3], mask)
+    assert gtok == 1 and 0.95 < gprob < 1.0 and cache.length == 12
+    cache.release()
+
+
+@pytest.mark.gpu
+def test_graph_draft_supports_qwen3_and_has_zero_cycle_leak(record_model_revision):
+    from onyx_cuda.cache import CacheState
+    from onyx_cuda.masking import TokenMask
+    from onyx_cuda.model import load_model
+    from onyx_cuda.prefill import prefill
+    from onyx_cuda.revisions import MODEL_REVISIONS
+
+    model_id = "Qwen/Qwen3-0.6B"
+    loaded = load_model(model_id, revision=MODEL_REVISIONS[model_id])
+    record_model_revision(model_id, loaded)
+    model = loaded.model
+    q_weight_before = model.model.layers[0].self_attn.q_proj.weight.clone()
+
+    # Warm one cycle to establish steady-state cuBLAS/Triton workspaces, then check zero leak across a second cycle.
+    cfg0 = prepare_draft_backend(model, capacity=1024)
+    assert cfg0["active"] == "graph", cfg0
+    close_draft_backend(model)
+    gc.collect()
+    torch.cuda.synchronize()
+    alloc_before = torch.cuda.memory_allocated()
+
+    cfg = prepare_draft_backend(model, capacity=1024)
+    assert cfg["active"] == "graph" and cfg["capacity"] == 1024
+    backend = model._onyx_draft_backend
+    try:
+        # Fused QKV must never mutate model weights.
+        assert torch.equal(model.model.layers[0].self_attn.q_proj.weight, q_weight_before)
+        prompt = loaded.tokenizer("Explain how speculative decoding works. " * 20)["input_ids"]
+        with torch.inference_mode():
+            first = prefill(model, prompt)
+            eager = CacheState.from_prefill(first.past_key_values, first.logits.device)
+            tokens, reference = [first.token_id.item()], []
+            for _ in range(24):
+                row = eager.extend(model, torch.tensor([[tokens[-1]]], device="cuda"))[0]
+                reference.append(row)
+                tokens.append(row.argmax(-1).item())
+            reference = torch.cat(reference)
+            del eager, first, row
+
+            cache = backend.start(prefill(model, prompt).past_key_values, len(prompt) + 64)
+            assert cache is not None
+            rows = cache.extend(model, torch.tensor([tokens[:24]], device="cuda"))[0]
+            assert (rows.argmax(-1) == reference.argmax(-1)).float().mean().item() >= 0.90
+            assert (rows.float() - reference.float()).abs().max().item() < 1.0
+
+            # Exact rollback + extend_token_and_prob + sparse extend_grammar_token.
+            cache.crop(len(prompt))
+            tok, prob = cache.extend_token_and_prob(model, [tokens[0]])
+            assert tok == rows[0].argmax(-1).item()
+            assert 0.0 < prob <= 1.0
+
+            vocab_size = model.config.vocab_size
+            valid_list = sorted({tok, tokens[1], 10, 20})
+            blocked = torch.ones(vocab_size, dtype=torch.bool, device="cuda")
+            blocked[valid_list] = False
+            mask = TokenMask(
+                blocked,
+                len(valid_list),
+                valid_ids=torch.tensor(valid_list, dtype=torch.long, device="cuda"),
+                valid_set=frozenset(valid_list),
+            )
+            cache.crop(len(prompt))
+            gtok, gprob = cache.extend_grammar_token(model, [tokens[0]], mask)
+            assert gtok in valid_list and 0.0 < gprob <= 1.0
+            cache.release()
+            del cache, reference, rows, mask, blocked
+    finally:
+        close_draft_backend(model)
+    gc.collect()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_allocated() == alloc_before
+    del q_weight_before, loaded, model
+    gc.collect()
+    torch.cuda.empty_cache()

@@ -171,7 +171,7 @@ class GreedyCheckpoint:
             self.constraint.release_states([previous])
             self.live_states.remove(previous)
 
-    def replay(self, target_cache, batch, generated):
+    def replay(self, target_cache, batch, generated, *, confirmed_prefix: int = 0):
         if self.cache is None:
             started = self._start()
             initial = prefill(self.model, self.prompt_ids)
@@ -304,30 +304,63 @@ class GreedyCheckpoint:
             rows = []
             state = self.state
             owned_state = None
+            batch_width = batch.shape[1]
+            confirmed_limit = max(0, min(confirmed_prefix, batch_width))
             try:
-                for i in range(batch.shape[1]):
-                    row = self.cache.extend(self.model, batch[:, i:i + 1])
-                    rows.append(row)
-                    # The verifier accepts at most through EOS; later logits are unused.
-                    if batch[0, i].item() in self.eos_token_ids:
-                        break
-                    if self.constraint is not None:
-                        next_state = self.constraint.advance_state(state, batch[0, i].item())
-                        self.live_states.add(next_state)
-                        if owned_state is not None:
-                            self.constraint.release_states([owned_state])
-                            self.live_states.remove(owned_state)
-                        state = owned_state = next_state
-                        # The verifier stops when a proposed token completes a
-                        # match that cannot grow; no following logits are used.
-                        choices = _grammar_choices(self.constraint, state, self.eos_token_ids)
-                        if not choices:
-                            break
-                        token = grammar_argmax(row[:, -1, :], choices).item()
+                i = 0
+                while i < batch_width:
+                    chunk_rows = None
+                    cache_len_before = self.cache.length
+                    if self.replay_backend is not None and i < confirmed_limit:
+                        widths = getattr(self.replay_backend, "widths", (2, 3, 8))
+                        rem_conf = confirmed_limit - i
+                        chunk_w = max((w for w in widths if w <= rem_conf), default=1)
+                        if chunk_w > 1:
+                            chunk_rows = self.replay_backend.extend(
+                                self.cache, batch[:, i:i + chunk_w]
+                            )
+                    if chunk_rows is not None:
+                        step_count = chunk_rows.shape[1]
                     else:
-                        token = row[:, -1, :].argmax(-1).item()
-                    if i + 1 < batch.shape[1] and token != batch[0, i + 1].item():
+                        chunk_rows = self.cache.extend(self.model, batch[:, i:i + 1])
+                        step_count = 1
+                    stopped_early = False
+                    for j in range(step_count):
+                        pos = i + j
+                        row = chunk_rows[:, j:j + 1, :]
+                        rows.append(row)
+                        # The verifier accepts at most through EOS; later logits are unused.
+                        if batch[0, pos].item() in self.eos_token_ids:
+                            stopped_early = True
+                            if j + 1 < step_count:
+                                self.cache.crop(cache_len_before + j + 1)
+                            break
+                        if self.constraint is not None:
+                            next_state = self.constraint.advance_state(state, batch[0, pos].item())
+                            self.live_states.add(next_state)
+                            if owned_state is not None:
+                                self.constraint.release_states([owned_state])
+                                self.live_states.remove(owned_state)
+                            state = owned_state = next_state
+                            # The verifier stops when a proposed token completes a
+                            # match that cannot grow; no following logits are used.
+                            choices = _grammar_choices(self.constraint, state, self.eos_token_ids)
+                            if not choices:
+                                stopped_early = True
+                                if j + 1 < step_count:
+                                    self.cache.crop(cache_len_before + j + 1)
+                                break
+                            token = grammar_argmax(row[:, -1, :], choices).item()
+                        else:
+                            token = row[:, -1, :].argmax(-1).item()
+                        if pos + 1 < batch_width and token != batch[0, pos + 1].item():
+                            stopped_early = True
+                            if j + 1 < step_count:
+                                self.cache.crop(cache_len_before + j + 1)
+                            break
+                    if stopped_early:
                         break
+                    i += step_count
             finally:
                 if owned_state is not None:
                     self.constraint.release_states([owned_state])

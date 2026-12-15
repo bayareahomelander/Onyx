@@ -263,3 +263,76 @@ def test_real_rounding_regressions_match_target_only_with_and_without_profiling(
                 replay_count += result.timings.verification_replays
             del result
     assert replay_count > 0
+
+
+def test_replay_chunks_confirmed_proposal_prefix_and_crops_on_early_mismatch():
+    from onyx_cuda.numerics import GreedyCheckpoint
+
+    class Cache:
+        def __init__(self, history):
+            self.past_key_values = SimpleNamespace(history=list(history))
+            self.attention_mask = torch.ones(1, len(history))
+            self.cache_position = torch.arange(len(history))
+            self.scalar_calls = 0
+
+        @property
+        def length(self):
+            return len(self.past_key_values.history)
+
+        def extend(self, model, ids):
+            self.scalar_calls += 1
+            self.past_key_values.history.extend(ids[0].tolist())
+            self.attention_mask = torch.ones(1, self.length)
+            self.cache_position = torch.arange(self.length)
+            logits = torch.full((1, ids.shape[1], 10), -10.0)
+            logits[0, :, 7] = 2.0
+            return logits
+
+        def crop(self, length):
+            del self.past_key_values.history[length:]
+            self.attention_mask = self.attention_mask[:, :length]
+            self.cache_position = self.cache_position[:length]
+
+    class FakeReplayBackend:
+        widths = (2, 3, 8)
+
+        def __init__(self, predictions):
+            self.predictions = predictions
+            self.extend_widths = []
+
+        def extend(self, cache, ids):
+            w = ids.shape[1]
+            self.extend_widths.append(w)
+            cache.past_key_values.history.extend(ids[0].tolist())
+            cache.attention_mask = torch.ones(1, cache.length)
+            cache.cache_position = torch.arange(cache.length)
+            logits = torch.full((1, w, 10), -10.0)
+            for j in range(w):
+                logits[0, j, self.predictions[j]] = 2.0
+            return logits
+
+    # Case 1: confirmed_prefix=3 chunks all 3 leading proposal tokens in one w=3 call.
+    backend = FakeReplayBackend([2, 3, 4])
+    model = SimpleNamespace(_onyx_replay_backend=backend)
+    cp = GreedyCheckpoint(model, [8, 8], None, set())
+    target = Cache([8, 8])
+    init_logits = torch.full((1, 10), -10.0)
+    init_logits[0, 1] = 2.0
+    cp.seed(target, init_logits)
+    batch = torch.tensor([[1, 2, 3, 4]])
+    logits = cp.replay(target, batch, [1], confirmed_prefix=3)
+    assert backend.extend_widths == [3]
+    assert logits.shape[1] == 4  # 3 from replay_backend + 1 scalar final bonus position
+    assert target.past_key_values.history == [8, 8, 1, 2, 3, 4]
+
+    # Case 2: early mismatch at position 0 inside a w=3 chunk crops KV cleanly back to length 3.
+    backend_mis = FakeReplayBackend([9, 3, 4])  # pos 0 predicts 9 != batch[1]=2
+    model_mis = SimpleNamespace(_onyx_replay_backend=backend_mis)
+    cp_mis = GreedyCheckpoint(model_mis, [8, 8], None, set())
+    target_mis = Cache([8, 8])
+    cp_mis.seed(target_mis, init_logits)
+    logits_mis = cp_mis.replay(target_mis, batch, [1], confirmed_prefix=3)
+    assert backend_mis.extend_widths == [3]
+    assert logits_mis.shape[1] == 1
+    assert logits_mis[0, 0].argmax(-1).item() == 9
+    assert target_mis.past_key_values.history == [8, 8, 1]

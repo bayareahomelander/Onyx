@@ -42,6 +42,7 @@ from onyx_cuda.masking import TokenMask
 from onyx_cuda.prefill import prefill
 
 _lifecycle_lock = threading.RLock()
+_warmup_streams: dict[torch.device, torch.cuda.Stream] = {}
 _REPLAY_WIDTHS = (2, 3, 8)
 _STAGE_REPLAY_WIDTHS = (2, 3, 8, 16)
 # A graph block holds one extra full KV copy while its trial cache is checked.
@@ -103,10 +104,12 @@ def _auto_unsupported_reason(model):
 
 
 def _tiled_linear(inputs, weight, output, bias=None):
-    width, _ = inputs.shape
+    width, in_features = inputs.shape
     size = weight.shape[0]
-    for start in range(0, size, 256):
-        end = min(start + 256, size)
+    # Keep wide-input tiles (e.g. down_proj K=12288) inside L2 across the batch.
+    tile = 128 if in_features > 4096 else 256
+    for start in range(0, size, tile):
+        end = min(start + tile, size)
         w = weight[start:end].T[None].expand(width, -1, -1)
         if bias is None:
             torch.bmm(inputs[:, None, :], w, out=output[:, None, start:end])
@@ -184,6 +187,26 @@ def _norm_per_token(module, inputs):
     return torch.cat([module(inputs[:, i:i + 1].contiguous()) for i in range(inputs.shape[1])], dim=1)
 
 
+def _hybrid_norm(module, inputs):
+    """Bitwise-exact batched RMSNorm matching 1-token reduction trees per row.
+
+    PyTorch CUDA mean(-1) can pick a different reduction tree for M>1 vs M=1,
+    changing FP32 variance by 1 ULP. Running only mean(-1) per token while
+    batching cast, square, rsqrt, and weight scaling keeps bitwise parity with
+    1-token scalar decoding at a fraction of the kernel launches.
+    """
+    if not (hasattr(module, "variance_epsilon") and hasattr(module, "weight")):
+        return _norm_per_token(module, inputs)
+    input_dtype = inputs.dtype
+    xf = inputs.to(torch.float32)
+    sq = xf.pow(2)
+    var = torch.cat(
+        [sq[:, i:i + 1].mean(-1, keepdim=True) for i in range(inputs.shape[1])],
+        dim=1,
+    )
+    return module.weight * (xf * torch.rsqrt(var + module.variance_epsilon)).to(input_dtype)
+
+
 def _sdpa_probe_prefix_lengths(widths):
     """Return short, aligned, odd, and max-context prefix lengths for SDPA probing."""
     max_prefix = _MAX_GRAPH_CONTEXT - max(widths)
@@ -224,10 +247,12 @@ def _probe_sdpa_math_bmm(model, device, widths, *, prefix_lengths=None):
                 qf = (q.permute(2, 1, 0, 3).float() * s_root).contiguous().view(width, hq, 1, hd)
                 kf_base = k.float() * s_root
                 vf_base = v.float()
-                kf_t = (
-                    kf_base.repeat_interleave(groups, dim=1)[0] if groups > 1 else kf_base[0]
-                ).transpose(1, 2)
-                vf = vf_base.repeat_interleave(groups, dim=1)[0] if groups > 1 else vf_base[0]
+                if groups > 1:
+                    kf_t = kf_base[0].unsqueeze(1).expand(hk, groups, total_len, hd).reshape(hq, total_len, hd).transpose(1, 2)
+                    vf = vf_base[0].unsqueeze(1).expand(hk, groups, total_len, hd).reshape(hq, total_len, hd)
+                else:
+                    kf_t = kf_base[0].transpose(1, 2)
+                    vf = vf_base[0]
                 matched = True
                 for i in (0, width // 2, width - 1):
                     end = total_len - width + i + 1
@@ -405,7 +430,7 @@ class GraphReplayBackend:
         down_buf = torch.empty((width, hidden_size), device=self.device, dtype=torch.float16)
 
         def run_qkv(layer):
-            normed = _norm_per_token(layer.input_layernorm, h_in).reshape(width, hidden_size)
+            normed = _hybrid_norm(layer.input_layernorm, h_in).reshape(width, hidden_size)
             attn = layer.self_attn
             exact_linear(normed, attn.q_proj.weight, attn.q_proj.bias, q_buf)
             exact_linear(normed, attn.k_proj.weight, attn.k_proj.bias, k_buf)
@@ -413,8 +438,8 @@ class GraphReplayBackend:
             q = q_buf.view(1, width, num_heads, head_dim)
             k = k_buf.view(1, width, kv_heads, head_dim)
             if is_qwen3:
-                q = _norm_per_token(attn.q_norm, q)
-                k = _norm_per_token(attn.k_norm, k)
+                q = _hybrid_norm(attn.q_norm, q)
+                k = _hybrid_norm(attn.k_norm, k)
             q, k = rotary_fn(q.transpose(1, 2), k.transpose(1, 2), cos_in, sin_in)
             if use_fp32_bmm_sdpa:
                 q_out.copy_(q.permute(2, 1, 0, 3).float() * math.sqrt(attn.scaling))
@@ -428,7 +453,7 @@ class GraphReplayBackend:
             mlp = layer.mlp
             exact_linear(att_in.reshape(width, -1), attn.o_proj.weight, attn.o_proj.bias, o_buf)
             h = h_in + o_buf.unsqueeze(0)
-            normed = _norm_per_token(layer.post_attention_layernorm, h).reshape(width, hidden_size)
+            normed = _hybrid_norm(layer.post_attention_layernorm, h).reshape(width, hidden_size)
             exact_linear(normed, mlp.gate_proj.weight, mlp.gate_proj.bias, gate_buf)
             exact_linear(normed, mlp.up_proj.weight, mlp.up_proj.bias, up_buf)
             act = mlp.act_fn(gate_buf) * up_buf
@@ -437,13 +462,16 @@ class GraphReplayBackend:
             torch.add(h, down_buf.unsqueeze(0), out=h_in)
 
         def run_head_batched():
-            normed_final.copy_(_norm_per_token(model.model.norm, h_in).reshape(width, hidden_size))
+            normed_final.copy_(_hybrid_norm(model.model.norm, h_in).reshape(width, hidden_size))
             if model.lm_head.bias is None:
                 torch.mm(normed_final, model.lm_head.weight.t(), out=logits_out)
             else:
                 torch.addmm(model.lm_head.bias, normed_final, model.lm_head.weight.t(), out=logits_out)
 
-        stream = torch.cuda.Stream(device=self.device)
+        stream = _warmup_streams.get(self.device)
+        if stream is None:
+            stream = torch.cuda.Stream(device=self.device)
+            _warmup_streams[self.device] = stream
         stream.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(stream):
             for _ in range(2):
@@ -677,10 +705,20 @@ class GraphReplayBackend:
                 groups = attention.num_key_value_groups
                 kf_base = key.float() * math.sqrt(attention.scaling)
                 vf_base = value.float()
-                kf_t = (
-                    kf_base.repeat_interleave(groups, dim=1)[0] if groups > 1 else kf_base[0]
-                ).transpose(1, 2)
-                vf = vf_base.repeat_interleave(groups, dim=1)[0] if groups > 1 else vf_base[0]
+                if groups > 1:
+                    hk_count = key.shape[1]
+                    kf_t = (
+                        kf_base[0].unsqueeze(1).expand(hk_count, groups, total_len, -1)
+                        .reshape(hk_count * groups, total_len, -1)
+                        .transpose(1, 2)
+                    )
+                    vf = (
+                        vf_base[0].unsqueeze(1).expand(hk_count, groups, total_len, -1)
+                        .reshape(hk_count * groups, total_len, -1)
+                    )
+                else:
+                    kf_t = kf_base[0].transpose(1, 2)
+                    vf = vf_base[0]
                 rows = []
                 for i in range(width):
                     end = total_len - width + i + 1
@@ -728,7 +766,7 @@ class GraphReplayBackend:
         normed_final = bundle["normed_final"]
         if expected is None:
             # Direct callers expect bitwise-exact logits for every position.
-            normed_final.copy_(_norm_per_token(model.model.norm, h_in).reshape(width, -1))
+            normed_final.copy_(_hybrid_norm(model.model.norm, h_in).reshape(width, -1))
             logits = torch.empty((width, model.config.vocab_size), device=self.device, dtype=torch.float16)
             if bundle.get("use_bmm", False):
                 _tiled_linear(normed_final, model.lm_head.weight, logits, model.lm_head.bias)

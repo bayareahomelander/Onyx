@@ -55,6 +55,25 @@
   `--draft-revision`) and a `gpu_8b` marker for default-8B release-gate tests
   on 22+ GiB GPUs, allowing the model-agnostic CUDA suite to run on smaller
   GPUs against a fitting compatible pair.
+- Extended `GraphDraftBackend` from `Qwen2ForCausalLM` to `Qwen3ForCausalLM`
+  (enabling CUDA draft graphs on `Qwen/Qwen3-0.6B` with VRAM-aware static KV
+  capacity so 8,192-context requests fit within 22 GiB alongside `Qwen3-8B`),
+  added optional Linux Triton fused draft kernels captured inside CUDA graphs
+  (RMSNorm+QKV, QK-norm+RoPE+KV write, split-K GQA decode, `o_proj`+residual,
+  RMSNorm+Gate/Up+SiLU\*up, and graphed fused `lm_head` argmax+max-prob
+  reduction) with pure-PyTorch fallback on Windows, optional non-mutating fused
+  QKV weights, sparse `lm_head` projection on tight grammar states (`<= 512`
+  valid tokens), and a pinned-memory short-sequence input fast path.
+- Added zero-lag drafting optimizations in `speculative.py` and `numerics.py`:
+  cumulative draft-confidence stopping (`threshold=0.35`, `max_gamma=23`),
+  `max_tokens <= 2` speculation skip, grammar forced-token skipping with
+  deferred draft KV catch-up and trailing terminal omission, high-precision
+  O(1) pre-draft prompt lookup (`min_n=5`, grammar-checked when constrained),
+  and `confirmed_prefix` proposal chunking in `GreedyCheckpoint.replay()`.
+- Optimized `GraphReplayBackend` with bitwise-exact `_hybrid_norm` (per-token
+  `mean(-1)` with batched cast/square/rsqrt/scale), adaptive `_tiled_linear`
+  L2 tiling (`tile=128` for `in_features > 4096`, `256` otherwise), and
+  `expand`-based FP32 `bmm` SDPA without `repeat_interleave`.
 - Unified `bmm` and `stage` graph recovery (`GraphReplayBackend`) onto
   per-layer stage CUDA graphs with `bmm` width gating (requiring core widths
   `(2, 3, 8)` and enabling `width=16` only where bitwise-exact), full-width
@@ -113,6 +132,27 @@
   skipped) passed and the 48-case `1.5B + 0.5B` benchmark reached 1.235x exact
   `stage` (1.019x scalar, 1.719x opt-in `off` with 47/48 parity; 48/48 exact
   parity, 15.1 s setup, 4.21 GiB peak allocated, 0 fallbacks, 0 leaks).
+- Batch-2 CUDA speedup verification on December 15, 2026 passed all 93 Rust
+  workspace tests (`89` `onyx-grammar`, `2` `onyx_cuda_rust`, `2` `onyx_rust`),
+  `cargo check --workspace`, and 1,373 non-GPU Python tests on both machines.
+  On Linux RTX 2080 Ti (22 GiB, `sm_75`), 31/32 GPU tests (including both
+  `gpu_8b` release gates; small-GPU VRAM guard skipped) and 8,192-context
+  `validate_model` runs passed for both `Qwen2.5-0.5B-Instruct` (`17.71 GiB`
+  peak allocated) and `Qwen3-0.6B` (`18.46 GiB` peak allocated, `0.0` max
+  replay diff); the 48-case `Qwen3-8B` benchmark reached **1.969x** exact `bmm`
+  (`1.679x` scalar, **2.335x** opt-in `off` with 47/48 parity; 48/48 exact
+  parity, `17.04 GiB` peak allocated, `0` fallbacks, `0` leaks, all 8
+  categories improved and zero long cases slower than target-only) with
+  `Qwen2.5-0.5B-Instruct`, and **1.974x** exact `bmm` (`1.686x` scalar,
+  `2.318x` `off`, 48/48 exact parity, `17.80 GiB` peak allocated, `4,608` draft
+  capacity, `0` fallbacks) with `Qwen3-0.6B`. Canonical `bmm` verification on
+  `sm_75` was verified bitwise-exact across widths `(2..32)` but measured
+  `2.58x` slower than eager (`86.35 ms` vs. `33.41 ms` at `w=4`) and not
+  adopted. On Windows 11 RTX 4050 (6 GiB, `sm_89`), all 30 decoupled general
+  GPU tests (`2` `gpu_8b` skipped) passed and the 48-case `1.5B + 0.5B`
+  benchmark reached **1.283x** exact `stage` (`1.030x` scalar, **1.855x**
+  opt-in `off` with 47/48 parity; 48/48 exact parity, `15.6 s` replay setup,
+  `4.22 GiB` peak allocated, `0` fallbacks, `0` leaks).
 
 ## 0.2.0 - 2026-12-07
 

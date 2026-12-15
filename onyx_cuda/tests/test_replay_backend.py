@@ -1028,3 +1028,38 @@ def test_graph_recovery_self_qualifies_bitwise_on_qwen2_and_qwen3(model_id, monk
     assert getattr(model, "_onyx_replay_disabled", False) is True
     close_replay_backend(model)
     assert not hasattr(model, "_onyx_replay_disabled")
+
+
+def test_hybrid_norm_and_adaptive_tiled_linear_match_scalar():
+    import onyx_cuda.replay_backend as rb
+
+    class FakeRMSNorm(torch.nn.Module):
+        def __init__(self, dim, eps=1e-6):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.linspace(0.5, 1.5, dim, dtype=torch.float16))
+            self.variance_epsilon = eps
+
+        def forward(self, hidden_states):
+            input_dtype = hidden_states.dtype
+            hidden_states = hidden_states.to(torch.float32)
+            variance = hidden_states.pow(2).mean(-1, keepdim=True)
+            hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+            return self.weight * hidden_states.to(input_dtype)
+
+    gen = torch.Generator().manual_seed(7)
+    x = torch.randn((1, 4, 64), generator=gen, dtype=torch.float16)
+    norm = FakeRMSNorm(64)
+    assert torch.equal(rb._hybrid_norm(norm, x), rb._norm_per_token(norm, x))
+    # Fallback path when module lacks variance_epsilon/weight attributes.
+    custom = lambda t: t * 2
+    assert torch.equal(rb._hybrid_norm(custom, x), rb._norm_per_token(custom, x))
+
+    # Adaptive _tiled_linear matches scalar F.linear on both narrow and wide in_features.
+    for in_f, out_f in ((32, 300), (4100, 150)):
+        inp = torch.randn((3, in_f), generator=gen, dtype=torch.float32)
+        w = torch.randn((out_f, in_f), generator=gen, dtype=torch.float32)
+        b = torch.randn((out_f,), generator=gen, dtype=torch.float32)
+        out = torch.empty((3, out_f), dtype=torch.float32)
+        rb._tiled_linear(inp, w, out, b)
+        ref = torch.nn.functional.linear(inp, w, b)
+        assert torch.allclose(out, ref, atol=1e-4, rtol=1e-4)
