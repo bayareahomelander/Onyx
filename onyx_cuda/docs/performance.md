@@ -85,9 +85,32 @@ short replies remain ~0.84x-0.88x.
 
 On Windows, draft CUDA graphs cut draft decode time from 23.2-27.4 ms/proposal
 (eager) to 2.9-7.8 ms/proposal (3x-9x faster draft) with 4.3-4.8 s setup,
-reducing replay-free total latency by 46%-53%. Post-`3508854`/`14872d5`
-verification on the default 8B pair on a 22 GiB RTX 2080 Ti (confirming `bmm`
-strategy selection and 8B benchmark parity) is pending.
+reducing replay-free total latency by 46%-53%.
+
+## December 14 RTX 2080 Ti verification (8B + 0.5B)
+
+On December 14, a clean-environment verification at `153b433` reran the 48-case
+benchmark (`--include-no-recovery`, 1 warmup + 3 measured runs) on the 22 GiB
+Linux RTX 2080 Ti (`sm_75`) against the default `Qwen/Qwen3-8B` target and
+`Qwen/Qwen2.5-0.5B-Instruct` draft:
+
+| Mode | Aggregate speedup over target-only | Parity vs. target-only |
+| --- | ---: | ---: |
+| Fixed gamma 3, draft graphs, scalar recovery (`ONYX_REPLAY_BACKEND=scalar`) | 1.358x | 48 / 48 |
+| Fixed gamma 3, draft graphs, self-qualifying `bmm` graph recovery (default `auto`) | **1.477x** | 48 / 48 |
+| Fixed gamma 3, draft graphs, recovery disabled (`ONYX_REPLAY_BACKEND=off`, opt-in) | **1.746x** | 47 / 48 |
+
+Startup self-qualification confirmed tiled `bmm` matches scalar `F.linear`
+bitwise on `sm_75` and automatically selected `active: "graph"`,
+`strategy: "bmm"` (52.2 s setup; draft graphs 4.9 s). Exact-mode totals were
+within 0.1% of December 9 (`1.477x` vs. `1.476x` graph, `1.358x` vs. `1.357x`
+scalar), all 48 outputs matched December 9 token for token (`2,592` total
+tokens), speculation counters were unchanged (`8,844` proposed, `4,740`
+accepted / 53.6%, `15` recoveries across three measured runs, `0` graph
+fallbacks), and peak allocated VRAM stayed at 17.31 GiB (17.17 GiB target-only
+and recovery-off). Opt-in `ONYX_REPLAY_BACKEND=off` skipped those recoveries
+for 1.746x aggregate (2.418x code, 2.174x JSON, 2.034x regex, 1.861x changing,
+1.497x prose), with 47/48 exact matches (`comparison` diverged at a 1-ULP tie).
 
 ## Earlier measurements
 
@@ -136,9 +159,18 @@ graphs. The CUDA test suite separates general GPU tests—runnable on smaller
 GPUs with `--target-model` / `--draft-model` pytest options—from
 `gpu_8b`-marked release-gate tests targeting the default 8B pair on 22+ GiB
 GPUs. Draft CUDA graphs and self-qualifying `stage` graph recovery were
-validated on Windows 11 (RTX 4050 6 GiB) on December 12-13, 2026 across the
-decoupled GPU tests, `validate_model` (8192 context), live Uvicorn API/SSE
-checks, and the 48-case benchmark.
+validated on Windows 11 (RTX 4050 6 GiB) on December 12-14, 2026 across
+`ONYX_VRAM_GUARD` fail-fast on default 8B (`0 B` allocated), the 29 decoupled
+general GPU tests (`2` `gpu_8b` skipped), `validate_model` (8192 context), live
+Uvicorn API/SSE checks (`stage` and `off`), and the 48-case `1.5B + 0.5B`
+benchmark (December 14 fresh rerun: `1.012x` scalar, `1.151x` `stage`, `1.683x`
+`off`, `48/48` exact parity, `47/48` `off` parity, `0` leaks). On December 14,
+a clean-environment run on the Linux RTX 2080 Ti (22 GiB) passed all 91 Rust
+tests, 1,345 non-GPU Python tests, 30/31 GPU tests (including both `gpu_8b`
+release gates; the small-GPU VRAM guard test skipped with 21.04 GiB free),
+`validate_model` (8192 context, 17.97 GiB peak allocated), live Uvicorn API/SSE
+checks (`bmm` and `off`), and the 48-case `Qwen3-8B` benchmark with zero CUDA
+memory leaks.
 
 ## Reproducing
 

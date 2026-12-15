@@ -55,9 +55,6 @@
   `--draft-revision`) and a `gpu_8b` marker for default-8B release-gate tests
   on 22+ GiB GPUs, allowing the model-agnostic CUDA suite to run on smaller
   GPUs against a fitting compatible pair.
-- Validated draft CUDA graphs and self-qualifying `stage` graph recovery on a
-  Windows 11 RTX 4050 (6 GiB, `sm_89`) with `Qwen2.5-1.5B-Instruct` +
-  `Qwen2.5-0.5B-Instruct` (see `docs/performance.md`).
 
 ### Packaging
 
@@ -66,6 +63,25 @@
   `Cargo.lock` moved to the repository root. `onyx_cuda/rust` now holds only
   the Python bindings, so build from a full clone: a copy of `onyx_cuda/`
   alone no longer contains the engine.
+
+### Validation
+
+- Clean-environment verification on a Linux RTX 2080 Ti (22 GiB, `sm_75`) on
+  December 14, 2026 passed all 91 Rust workspace tests, 1,345 non-GPU Python
+  tests, and 30/31 GPU tests (including both `gpu_8b` release-gate tests; the
+  small-GPU VRAM guard test skipped with 21.04 GiB free), plus `validate_model`
+  (8192 context, 17.97 GiB peak allocated) and live Uvicorn HTTP/SSE checks.
+  Self-qualifying graph recovery automatically selected `strategy: "bmm"` on
+  `Qwen3-8B` and held the 48-case benchmark at 1.477x exact (1.358x scalar,
+  1.746x opt-in `off` with 47/48 parity; `comparison` diverged), matching
+  December 9 token for token with 0 graph fallbacks and 17.31 GiB peak
+  allocated VRAM.
+- Clean-environment verification on Windows 11 (RTX 4050 6 GiB, `sm_89`) on
+  December 12-14, 2026 verified `ONYX_VRAM_GUARD` fail-fast on default 8B
+  (`0 B` allocated), all 29 decoupled general GPU tests (`2` `gpu_8b` skipped),
+  `validate_model` (8192 context), live Uvicorn HTTP/SSE checks, draft CUDA
+  graphs, and self-qualifying `stage` graph recovery on `Qwen2.5-1.5B-Instruct`
+  + `Qwen2.5-0.5B-Instruct` (see `docs/performance.md`).
 
 ## 0.2.0 - 2026-12-07
 
