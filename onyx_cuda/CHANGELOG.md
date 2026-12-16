@@ -116,7 +116,7 @@
   (`0 B` allocated), all 29 decoupled general GPU tests (`2` `gpu_8b` skipped),
   `validate_model` (8192 context), live Uvicorn HTTP/SSE checks, draft CUDA
   graphs, and self-qualifying `stage` graph recovery on `Qwen2.5-1.5B-Instruct`
-  + `Qwen2.5-0.5B-Instruct` (see `docs/performance.md`).
+  + `Qwen2.5-0.5B-Instruct`.
 - Batch-1 CUDA speedup verification on December 15, 2026 passed all 93 Rust
   workspace tests (`89` `onyx-grammar`, `2` `onyx_cuda_rust`, `2` `onyx_rust`),
   both `extension-module` checks, and 1,365 non-GPU Python tests on both
