@@ -130,7 +130,7 @@ button:disabled { opacity: 0.45; cursor: default; }
 <main class="page">
   <header class="masthead">
     <p class="wordmark">Onyx</p>
-    <p class="source" id="source">Sample runs recorded October 1, 2026 on an RTX 2080 Ti</p>
+    <p class="source" id="source">Sample runs recorded December 15, 2026 on an RTX 2080 Ti</p>
   </header>
 
   <h1 class="headline" id="headline" aria-live="polite">One prompt, decoded twice on the same GPU.</h1>
@@ -170,26 +170,29 @@ button:disabled { opacity: 0.45; cursor: default; }
     </article>
   </section>
 
-  <p class="note" id="note">Sample runs: real outputs and times recorded October 1, 2026 on an RTX 2080 Ti.
-    Token arrival within each run is reconstructed from its recorded verification rounds.</p>
+  <p class="note" id="note">Sample runs: real outputs and token arrival times recorded December 15, 2026 on an
+    RTX 2080 Ti.</p>
 </main>
 
 <script>
 "use strict";
 
-// Recorded October 1, 2026 on an RTX 2080 Ti: Qwen3-8B FP16 target, Qwen2.5-0.5B
-// draft, gamma 3, draft and recovery CUDA graphs. Token pieces come from the target
-// tokenizer; times and round counts are the server's streamed metrics.
+// Recorded December 15, 2026 on an RTX 2080 Ti: Qwen3-8B FP16 target, Qwen2.5-0.5B
+// draft proposing up to 23 tokens a round while confident, draft and recovery CUDA
+// graphs. Token pieces come from the target tokenizer; totals and round counts are the
+// server's streamed metrics. arrival_ms gives each piece the arrival of the streamed
+// chunk that completed it, pinned to the server's clock as toRun() pins a live race, so
+// Onyx's pieces share their round's arrival.
 const SAMPLES = [
-  {"id": "array_json", "label": "JSON array", "messages": [{"role": "system", "content": "You are a concise assistant."}, {"role": "user", "content": "Return a JSON array containing the integers 1 through 12."}], "regex": null, "json_schema": {"type": "array", "items": {"type": "integer"}, "minItems": 12, "maxItems": 12}, "max_tokens": 512, "completion_tokens": 39, "pieces": ["[", "1", ",", " ", "2", ",", " ", "3", ",", " ", "4", ",", " ", "5", ",", " ", "6", ",", " ", "7", ",", " ", "8", ",", " ", "9", ",", " ", "1", "0", ",", " ", "1", "1", ",", " ", "1", "2", "]"], "target": {"ttft_ms": 46.4, "total_ms": 1365.68, "tokens_per_second": 28.8}, "speculative": {"ttft_ms": 48.15, "total_ms": 569.17, "tokens_per_second": 72.93, "acceptance_rate": 1.0, "speculative_iterations": 10}},
-  {"id": "digits", "label": "32 digits", "messages": [{"role": "system", "content": "You are a concise assistant."}, {"role": "user", "content": "Return 32 digits, using the repeating pattern 1234567890."}], "regex": "[0-9]{32}", "json_schema": null, "max_tokens": 512, "completion_tokens": 32, "pieces": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "1", "2"], "target": {"ttft_ms": 46.09, "total_ms": 1126.64, "tokens_per_second": 28.69}, "speculative": {"ttft_ms": 46.24, "total_ms": 451.7, "tokens_per_second": 76.46, "acceptance_rate": 1.0, "speculative_iterations": 8}},
-  {"id": "binary_search", "label": "Python function", "messages": [{"role": "system", "content": "You are a concise assistant."}, {"role": "user", "content": "Write only an iterative Python binary search function returning an index or -1."}], "regex": null, "json_schema": null, "max_tokens": 512, "completion_tokens": 89, "pieces": ["```", "python", "\n", "def", " binary", "_search", "(arr", ",", " target", "):\n", "   ", " left", ",", " right", " =", " ", "0", ",", " len", "(arr", ")", " -", " ", "1", "\n", "   ", " while", " left", " <=", " right", ":\n", "       ", " mid", " =", " (", "left", " +", " right", ")", " //", " ", "2", "\n", "       ", " if", " arr", "[mid", "]", " ==", " target", ":\n", "           ", " return", " mid", "\n", "       ", " elif", " arr", "[mid", "]", " <", " target", ":\n", "           ", " left", " =", " mid", " +", " ", "1", "\n", "       ", " else", ":\n", "           ", " right", " =", " mid", " -", " ", "1", "\n", "   ", " return", " -", "1", "\n", "```"], "target": {"ttft_ms": 43.78, "total_ms": 3088.62, "tokens_per_second": 28.9}, "speculative": {"ttft_ms": 43.84, "total_ms": 1164.12, "tokens_per_second": 78.55, "acceptance_rate": 0.94, "speculative_iterations": 23}}
+  {"id": "array_json", "label": "JSON array", "messages": [{"role": "system", "content": "You are a concise assistant."}, {"role": "user", "content": "Return a JSON array containing the integers 1 through 12."}], "regex": null, "json_schema": {"type": "array", "items": {"type": "integer"}, "minItems": 12, "maxItems": 12}, "max_tokens": 512, "completion_tokens": 39, "pieces": ["[", "1", ",", " ", "2", ",", " ", "3", ",", " ", "4", ",", " ", "5", ",", " ", "6", ",", " ", "7", ",", " ", "8", ",", " ", "9", ",", " ", "1", "0", ",", " ", "1", "1", ",", " ", "1", "2", "]"], "target": {"ttft_ms": 44.23, "total_ms": 1372.12, "tokens_per_second": 28.62, "arrival_ms": [44.2, 79.2, 113.9, 149.3, 183.8, 218.4, 252.8, 287.2, 322.0, 356.9, 391.4, 426.0, 460.5, 495.0, 529.7, 564.6, 599.6, 634.6, 669.8, 704.8, 740.0, 774.8, 809.9, 844.5, 879.6, 914.3, 949.2, 984.4, 1019.1, 1053.8, 1089.1, 1124.3, 1159.4, 1194.5, 1229.9, 1265.3, 1300.5, 1336.0, 1372.1]}, "speculative": {"ttft_ms": 44.12, "total_ms": 230.54, "tokens_per_second": 203.85, "acceptance_rate": 1.0, "speculative_iterations": 2, "arrival_ms": [44.1, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 154.9, 228.5, 228.5, 228.5, 228.5, 228.5, 228.5, 228.5, 228.5, 228.5, 228.5, 228.5, 228.5, 228.5, 228.5]}},
+  {"id": "digits", "label": "32 digits", "messages": [{"role": "system", "content": "You are a concise assistant."}, {"role": "user", "content": "Return 32 digits, using the repeating pattern 1234567890."}], "regex": "[0-9]{32}", "json_schema": null, "max_tokens": 512, "completion_tokens": 32, "pieces": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "1", "2"], "target": {"ttft_ms": 44.57, "total_ms": 1130.37, "tokens_per_second": 28.55, "arrival_ms": [44.6, 79.6, 114.3, 148.9, 183.6, 218.1, 253.1, 287.9, 323.0, 358.1, 393.1, 428.2, 463.4, 498.6, 533.7, 568.6, 603.4, 638.1, 673.0, 708.0, 742.7, 777.4, 812.1, 847.2, 882.4, 917.8, 953.0, 988.4, 1023.9, 1059.2, 1094.6, 1130.4]}, "speculative": {"ttft_ms": 44.89, "total_ms": 192.41, "tokens_per_second": 210.13, "acceptance_rate": 1.0, "speculative_iterations": 2, "arrival_ms": [44.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 151.9, 191.2, 191.2, 191.2, 191.2, 191.2, 191.2, 191.2]}},
+  {"id": "binary_search", "label": "Python function", "messages": [{"role": "system", "content": "You are a concise assistant."}, {"role": "user", "content": "Write only an iterative Python binary search function returning an index or -1."}], "regex": null, "json_schema": null, "max_tokens": 512, "completion_tokens": 89, "pieces": ["```", "python", "\n", "def", " binary", "_search", "(arr", ",", " target", "):\n", "   ", " left", ",", " right", " =", " ", "0", ",", " len", "(arr", ")", " -", " ", "1", "\n", "   ", " while", " left", " <=", " right", ":\n", "       ", " mid", " =", " (", "left", " +", " right", ")", " //", " ", "2", "\n", "       ", " if", " arr", "[mid", "]", " ==", " target", ":\n", "           ", " return", " mid", "\n", "       ", " elif", " arr", "[mid", "]", " <", " target", ":\n", "           ", " left", " =", " mid", " +", " ", "1", "\n", "       ", " else", ":\n", "           ", " right", " =", " mid", " -", " ", "1", "\n", "   ", " return", " -", "1", "\n", "```"], "target": {"ttft_ms": 44.23, "total_ms": 3140.37, "tokens_per_second": 28.42, "arrival_ms": [44.2, 79.8, 114.6, 150.1, 185.4, 220.7, 256.1, 291.1, 326.1, 361.6, 396.8, 432.0, 467.4, 502.5, 538.0, 573.3, 608.6, 644.1, 679.4, 714.9, 750.1, 785.9, 821.6, 857.5, 893.1, 928.8, 964.6, 1000.0, 1035.3, 1071.0, 1106.8, 1142.0, 1177.5, 1212.8, 1248.0, 1283.3, 1319.1, 1354.4, 1389.9, 1425.2, 1460.6, 1496.3, 1531.8, 1567.5, 1603.0, 1638.8, 1674.5, 1710.0, 1745.6, 1781.4, 1817.2, 1853.1, 1889.0, 1924.8, 1960.5, 1996.6, 2032.4, 2068.5, 2104.5, 2140.2, 2176.2, 2211.8, 2248.0, 2284.2, 2320.3, 2356.1, 2391.9, 2427.6, 2463.3, 2498.9, 2534.5, 2570.1, 2605.6, 2641.6, 2677.2, 2713.0, 2748.8, 2784.6, 2820.2, 2856.1, 2891.8, 2927.5, 2963.3, 2998.9, 3034.4, 3069.8, 3105.1, 3140.4]}, "speculative": {"ttft_ms": 44.8, "total_ms": 527.81, "tokens_per_second": 182.19, "acceptance_rate": 0.85, "speculative_iterations": 6, "arrival_ms": [44.8, 110.9, 110.9, 110.9, 110.9, 110.9, 110.9, 159.2, 159.2, 159.2, 159.2, 159.2, 159.2, 257.4, 257.4, 257.4, 257.4, 257.4, 257.4, 257.4, 257.4, 257.4, 257.4, 257.4, 257.4, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 354.1, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 450.8, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4, 526.4]}}
 ];
 
 const SPEEDS = [[1, "1×", "Real time"], [0.5, "½×", "Half speed"], [0.25, "¼×", "Quarter speed"]];
 const LANES = ["base", "onyx"];
 // Streamed chunks this close together arrived from the same verification round. Rounds
-// land 45-60 ms apart on the RTX 2080 Ti; a round's last tokens can trail by about 4 ms.
+// land about 35-70 ms apart on the RTX 2080 Ti, and a round's tokens within about 2 ms.
 const ROUND_GAP_MS = 12;
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -197,58 +200,19 @@ const state = {
   live: false, models: { target: "Qwen3-8B", draft: "Qwen2.5-0.5B" },
 };
 
-function seededRandom(seed) {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+// Sample runs replay their recorded arrival times: the target's tokens one at a time,
+// Onyx's a verification round at a time.
+function replay(sample) {
+  const text = sample.pieces.join("");
+  const lane = (metrics, speculative) => {
+    let round = 0;
+    const events = sample.pieces.map((piece, i) => {
+      if (speculative && i && metrics.arrival_ms[i] !== metrics.arrival_ms[i - 1]) round += 1;
+      return { t: metrics.arrival_ms[i], text: piece, round };
+    });
+    return { events, text, tokens: sample.completion_tokens, metrics };
   };
-}
-
-function hash(text) {
-  let h = 2166136261;
-  for (const ch of text) h = Math.imul(h ^ ch.codePointAt(0), 16777619);
-  return h >>> 0;
-}
-
-// Sample runs rebuild token arrival from recorded totals: the target emits one token
-// per step; Onyx emits each verification round's tokens together.
-function synthesize(sample) {
-  const random = seededRandom(hash(sample.id));
-  const pieces = sample.pieces;
-  const count = sample.completion_tokens;
-  const base = sample.target;
-  const step = (base.total_ms - base.ttft_ms) / Math.max(count - 1, 1);
-  const baseEvents = pieces.map((text, i) => ({
-    t: Math.min(base.ttft_ms + i * step + (i && i < count - 1 ? (random() - 0.5) * 0.16 * step : 0), base.total_ms),
-    text, round: 0,
-  }));
-
-  const onyx = sample.speculative;
-  const rounds = Math.max(onyx.speculative_iterations, 1);
-  const rest = count - 1;
-  const floor = Math.floor(rest / rounds);
-  const sizes = Array(rounds).fill(floor);
-  for (let extra = rest - floor * rounds; extra > 0; extra--) {
-    const candidates = sizes.map((size, i) => i).filter((i) => sizes[i] === floor);
-    sizes[candidates[Math.floor(random() * candidates.length)]] += 1;
-  }
-  const roundStep = (onyx.total_ms - onyx.ttft_ms) / rounds;
-  const onyxEvents = [{ t: onyx.ttft_ms, text: pieces[0], round: 0 }];
-  let next = 1;
-  sizes.forEach((size, r) => {
-    const t = onyx.ttft_ms + (r + 1) * roundStep + (r < rounds - 1 ? (random() - 0.5) * 0.12 * roundStep : 0);
-    for (let j = 0; j < size && next < pieces.length; j++, next++) onyxEvents.push({ t, text: pieces[next], round: r + 1 });
-  });
-
-  const text = pieces.join("");
-  return {
-    base: { events: baseEvents, text, tokens: count, metrics: base },
-    onyx: { events: onyxEvents, text, tokens: count, metrics: onyx },
-  };
+  return { base: lane(sample.target, false), onyx: lane(sample.speculative, true) };
 }
 
 // Streams one completion and notes when each text chunk arrived.
@@ -376,7 +340,7 @@ function renderMode() {
   $("name-base").textContent = $("title-base").textContent = `${target} alone`;
   $("how-onyx").textContent = `${draft} drafts, ${target} verifies`;
   $("play").textContent = state.live ? "Run race" : "Play race";
-  // Live races need no footnote; sample runs must say their timing is reconstructed.
+  // Live races need no footnote; sample runs must say when and where they were recorded.
   $("note").hidden = state.live;
 }
 
@@ -415,6 +379,13 @@ function buildTimeline(recording) {
   // One mark size for both lanes, so a token looks the same in each.
   const pitch = (width * Math.min(gap(recording.base.events), gap(recording.onyx.events))) / span;
   const size = Math.max(2, Math.min(8, Math.floor(pitch - 2)));
+  // A round can bring up to 24 tokens: shrink the stacking step, and the marks' height,
+  // until Onyx's tallest round fits the track.
+  const stacks = new Map();
+  for (const event of recording.onyx.events) stacks.set(event.t, (stacks.get(event.t) || 0) + 1);
+  const room = ($("track-onyx").clientHeight || 52) - 12;
+  const rise = Math.min(size + 3, room / Math.max(1, ...stacks.values()));
+  const height = Math.max(2, Math.min(size, rise - 1));
 
   const marks = { span };
   for (const lane of LANES) {
@@ -427,8 +398,9 @@ function buildTimeline(recording) {
       const mark = document.createElement("i");
       mark.className = "mark";
       mark.style.left = `calc(${(event.t / span) * 100}% - ${size / 2}px)`;
-      mark.style.bottom = `${8 + level * (size + 3)}px`;
-      mark.style.width = mark.style.height = `${size}px`;
+      mark.style.bottom = `${8 + level * rise}px`;
+      mark.style.width = `${size}px`;
+      mark.style.height = `${height}px`;
       track.append(mark);
       return mark;
     });
@@ -467,7 +439,7 @@ function prepare(recording) {
 }
 
 function reset() {
-  prepare(state.live ? null : synthesize(state.sample));
+  prepare(state.live ? null : replay(state.sample));
 }
 
 function announce(recording) {
@@ -580,7 +552,7 @@ function primaryAction() {
   if (state.live) {
     runLive();
   } else {
-    prepare(synthesize(state.sample));
+    prepare(replay(state.sample));
     play();
   }
 }
