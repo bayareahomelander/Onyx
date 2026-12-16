@@ -39,12 +39,13 @@ python -m uvicorn onyx.server:app --host 127.0.0.1 --port 8000
 For NVIDIA CUDA setup, model selection, and benchmarks, see the
 [Onyx CUDA README](onyx_cuda/README.md).
 
-The CUDA implementation defaults to fixed gamma 3 with a Qwen3-8B FP16 target
-and Qwen2.5-0.5B draft on a 22 GiB GPU, decoding draft tokens with CUDA graphs.
-On the validated RTX 2080 Ti, where graph recovery is the default, it achieved
-**1.492x aggregate target-only speed** across 48 cases (**1.370x** with scalar
-recovery), with outputs identical to target-only generation. Draft graphs add
-about 4 seconds of startup and graph recovery about 45 seconds; see
+The CUDA implementation pairs a Qwen3-8B FP16 target with a Qwen2.5-0.5B draft
+on a 22 GiB GPU. The draft runs as CUDA graphs and keeps proposing tokens, up to
+23 a round, while it stays confident. On the validated RTX 2080 Ti, where graph
+recovery is the default, it achieved **1.973x aggregate target-only speed**
+across 48 cases (**1.682x** with scalar recovery), with outputs identical to
+target-only generation. Draft graphs add about 5 seconds of startup and graph
+recovery about 20 seconds; see
 [CUDA performance and limitations](onyx_cuda/README.md#measured-performance).
 
 ## Example

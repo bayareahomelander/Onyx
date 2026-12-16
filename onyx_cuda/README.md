@@ -27,35 +27,39 @@ https://github.com/user-attachments/assets/e0e805ad-8085-4640-b515-620c59d7c744
 
 ## Measured performance
 
-On a Linux RTX 2080 Ti, across a fixed 48-case benchmark, Onyx generated 1.49x
+On a Linux RTX 2080 Ti, across a fixed 48-case benchmark, Onyx generated 1.97x
 faster in aggregate than Qwen3-8B alone, and every output matched the target
 alone token for token, including the finish reason:
 
 | Workload | Cases | Speedup over target-only |
 | --- | ---: | ---: |
-| Code | 6 | 2.44x |
-| JSON Schema output | 4 | 2.11x |
-| Regex-constrained output | 4 | 2.07x |
-| Information extraction | 6 | 1.85x |
-| Original mixed prompts | 9 | 1.62x |
-| Output that changes pattern | 3 | 1.39x |
-| Prose | 8 | 1.22x |
-| Short replies | 8 | 1.13x |
-| **All cases** | **48** | **1.49x** |
+| Code | 6 | 4.72x |
+| JSON Schema output | 4 | 3.87x |
+| Regex-constrained output | 4 | 3.48x |
+| Information extraction | 6 | 2.43x |
+| Original mixed prompts | 9 | 1.96x |
+| Output that changes pattern | 3 | 1.95x |
+| Prose | 8 | 1.47x |
+| Short replies | 8 | 1.15x |
+| **All cases** | **48** | **1.97x** |
 
 Constrained baselines enforce the same regex or schema, so these figures measure
-the gain from speculation alone. Nine cases remain slower than target-only: six
-with very short outputs (at most 21 ms slower) and three longer requests that
-needed numerical recovery. [Performance details](docs/performance.md) cover the
-method, scalar-recovery results, history, and validation.
+the gain from speculation alone. Five cases remain slower than target-only, all
+replies of one to three tokens, by at most 20 ms.
+[Performance details](docs/performance.md) cover the method, scalar-recovery
+results, history, and validation.
 
 ## How it works
 
-- **Draft, then verify.** Each round, the Qwen2.5-0.5B draft proposes up to three
-  tokens. The Qwen3-8B target scores the current token and every proposal in one
-  forward pass, keeps the longest prefix it agrees with, and adds its own next
-  token, so a round emits one to four tokens. Both KV caches are then cropped back
-  to the accepted tokens.
+- **Draft, then verify.** Each round, the Qwen2.5-0.5B draft keeps proposing
+  tokens while it stays confident: it stops once the product of its top-token
+  probabilities falls below 0.35, or at 23 tokens. When the last five tokens also
+  appear earlier in the prompt or output, the tokens that followed them there are
+  proposed instead, without running the draft, and a token the grammar forces
+  needs no draft step. The Qwen3-8B target scores the current token and every
+  proposal in one forward pass, keeps the longest prefix it agrees with, and adds
+  its own next token, so a round emits 1 to 24 tokens. Both KV caches are then
+  cropped back to the accepted tokens.
 - **The target decides every token.** Greedy output therefore matches the target
   running alone, token for token and including the finish reason, and real-model
   tests check it. Requests with a positive temperature sample from the target
@@ -63,14 +67,17 @@ method, scalar-recovery results, history, and validation.
 - **FP16 near-ties are repaired.** Scoring several positions in one batch can round
   differently from one-token decoding. When the two best eligible scores at a
   position are within FP16 rounding of each other, Onyx recomputes them with
-  one-token steps from a clean checkpoint cache. On the validated GPU, CUDA graphs
-  replay the emitted history of unconstrained requests in blocks of up to eight
-  tokens, matching one-token steps bitwise.
+  one-token steps from a clean checkpoint cache. CUDA graphs replay the emitted
+  history, constrained or not, in blocks of up to 16 tokens once startup checks
+  show they match one-token steps bitwise on the GPU, as they do on the tested
+  RTX 2080 Ti and RTX 4050.
 - **The draft runs as CUDA graphs.** The draft's decoder step is reimplemented over
-  its own weights with a static KV cache and captured as CUDA graphs, cutting draft
-  time from about 7.5-9.8 ms to 4.1-4.4 ms per token. The draft prefills the prompt
-  only after the target picks the first token, so speculation adds almost nothing
-  to time to first token.
+  its own weights with a static KV cache and captured as CUDA graphs, with fused
+  Triton kernels inside them on Linux. On the RTX 2080 Ti this cuts draft time
+  from about 8.7-8.9 ms to 2.5-2.7 ms per token (4.2-4.6 ms with the plain
+  PyTorch graphs that Windows uses). The draft prefills the prompt only after the
+  target picks the first token, so speculation adds almost nothing to time to
+  first token.
 - **Grammar masks live on the GPU.** A Rust engine (regex DFAs and a stack-based JSON
   Schema parser, exposed through PyO3) works out which tokens are legal in each
   grammar state from the target tokenizer's raw bytes. Its scans are cached by

@@ -1,7 +1,8 @@
 # Onyx CUDA performance
 
-The [README](../README.md#measured-performance) summarizes these results. This
-page gives the method, both recovery modes, earlier measurements, and validation.
+The [README](../README.md#measured-performance) summarizes the
+[December 15 rerun](#december-15-rerun-readme-figures). This page gives the
+method, both recovery modes, earlier measurements, and validation.
 
 ## September 28 comparison
 
@@ -324,6 +325,41 @@ outputs matched target-only token for token (`3,697` total tokens, `12,861`
 proposed, `8,586` accepted / 66.8%, `2,481` iterations down from `3,579`, `0`
 fallbacks, `0` leaks).
 
+## December 15 rerun (README figures)
+
+Later on December 15, a fresh deployment of commit `0b131f8` (batch 2) reran the
+benchmark with its default settings (one warmup and three measured runs per
+mode, without `--include-no-recovery`) on the same Linux RTX 2080 Ti and the
+default `Qwen/Qwen3-8B` + `Qwen/Qwen2.5-0.5B-Instruct` pair:
+
+| Category | Cases | Graph recovery (default) | Scalar recovery |
+| --- | ---: | ---: | ---: |
+| Code | 6 | 4.715x | 4.706x |
+| JSON | 4 | 3.866x | 3.830x |
+| Regex | 4 | 3.478x | 3.499x |
+| Extraction | 6 | 2.431x | 2.429x |
+| Text | 9 | 1.965x | 1.963x |
+| Changing | 3 | 1.951x | 1.500x |
+| Prose | 8 | 1.468x | 1.223x |
+| Short | 8 | 1.150x | 1.154x |
+| **All cases** | **48** | **1.973x** | **1.682x** |
+
+Target-only time was unchanged from December 9 (93.64 s vs. 93.51 s, summing
+per-case medians), while speculative generation took 47.45 s with graph recovery
+(63.37 s on December 9, 25% less) and 55.65 s with scalar recovery (68.91 s, 19%
+less). All 48 outputs matched target-only and December 9 token for token, with
+2,349 speculative rounds, 5,409 of 8,901 proposed tokens accepted (60.8%), 18
+recoveries, and no graph fallbacks across the three measured runs. Five cases
+stayed slower than target-only, all replies of one to three tokens, by at most
+20 ms. Graph recovery setup took 21.2 s, with `bmm` qualified at all four widths
+`(2, 3, 8, 16)`, and draft graph setup 5.3 s; peak allocated VRAM was 17.04 GiB.
+Both aggregates are within 0.3% of the batch-2 verification above.
+
+Measured separately on the same GPU, one `Qwen2.5-0.5B-Instruct` draft step
+through the production proposal path took 8.7-8.9 ms eager, 4.2-4.6 ms with the
+pure-PyTorch draft graphs that Windows uses, and 2.5-2.7 ms with the default
+Linux Triton graphs, at 46- and 3,037-token prompts.
+
 ## Earlier measurements
 
 Earlier on September 28, before draft catch-up steps were folded into the next
@@ -343,11 +379,13 @@ and not at all when generation ends there. Across the 48 cases, speculation adds
 
 ## Draft graphs and memory
 
-Draft graphs cut draft cost from about 7.5-9.8 ms to 4.1-4.4 ms per token and
-add about 4 seconds of startup; graph recovery preparation adds about 45 seconds.
-Peak memory in the comparison was 17.31 GiB allocated. On September 27, forced
-recoveries with 5,000 to 8,000 prompt tokens and both graph sets loaded matched
-target-only output and peaked at 19.54 GiB allocated.
+Before the December 15 changes, draft graphs cut draft cost from about 7.5-9.8 ms
+to 4.1-4.4 ms per token and added about 4 seconds of startup; graph recovery
+preparation added about 45 seconds. Peak memory in the comparison was 17.31 GiB
+allocated. On September 27, forced recoveries with 5,000 to 8,000 prompt tokens
+and both graph sets loaded matched target-only output and peaked at 19.54 GiB
+allocated. The [December 15 rerun](#december-15-rerun-readme-figures) has current
+figures.
 
 ## Long constrained outputs
 
@@ -356,9 +394,9 @@ as GPU masks, so long text inside a JSON string no longer rescans the vocabulary
 at every token. In a separate September 27 check of four long-text requests (a
 JSON summary, JSON records with descriptions, code in a JSON string, and a broad
 regex), speculation measured 0.74x-2.01x against target-only, up from
-0.49x-0.99x before the cache, with identical output. The JSON summary stays
-slower because its one numerical recovery runs in scalar steps: graph recovery
-does not apply to constrained requests.
+0.49x-0.99x before the cache, with identical output. The JSON summary stayed
+slower because its one numerical recovery ran in scalar steps: graph recovery did
+not yet apply to constrained requests.
 
 ## Validation
 
@@ -412,8 +450,9 @@ To reproduce the comparison on your GPU, use a new output filename for each run:
 python -m onyx_cuda.benchmark --output validation/speedups.json
 ```
 
-One interleaved run times target-only and fixed gamma 3 generation, and adds a
-graph-recovery mode when the target passes startup bitwise self-qualification
+One interleaved run times target-only and default gamma 3 generation (whose
+draft keeps proposing, up to 23 tokens a round, while it stays confident), and
+adds a graph-recovery mode when the target passes startup bitwise self-qualification
 (`bmm` strategy where tiled `bmm` matches scalar `F.linear` bitwise, or `stage`
 strategy otherwise). `--gamma 2 3` compares several gammas in the same run, and
 `--include-no-recovery` also times `ONYX_REPLAY_BACKEND=off` and reports its

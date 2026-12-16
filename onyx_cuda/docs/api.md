@@ -121,8 +121,8 @@ during a stream arrives as an `error` object followed by `[DONE]`.
 | Setting | Default |
 | --- | --- |
 | Target / draft | Pinned Qwen3-8B / Qwen2.5-0.5B-Instruct, FP16 |
-| Decoding | Fixed gamma 3 speculation for greedy requests; target-only sampling for positive temperature |
-| Draft decoding | CUDA graphs for the pinned draft; ordinary forward otherwise |
+| Decoding | Speculation for greedy requests, the draft proposing up to 23 tokens a round while it stays confident; target-only sampling for positive temperature |
+| Draft decoding | CUDA graphs for FP16 Qwen2 and Qwen3 drafts, with fused Triton kernels on Linux; ordinary forward otherwise |
 | Thinking | Disabled |
 | Context / maximum output | 8192 tokens including prompt / 4096 output tokens |
 | Numerical recovery | Self-qualifying graph recovery on supported Qwen2/Qwen3 CUDA targets, scalar fallback elsewhere |
