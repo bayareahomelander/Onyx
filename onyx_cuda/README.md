@@ -15,15 +15,15 @@ time, and both outputs match exactly.
 
 **Python function**, free-form text:
 
-https://github.com/user-attachments/assets/615559ff-cbeb-4468-b74b-c8e33a00f2bd
+https://github.com/user-attachments/assets/e968cfb6-7441-493a-926c-339722f6077a
 
 **JSON array**, constrained by a JSON Schema:
 
-https://github.com/user-attachments/assets/4b654cb7-8bca-466b-9ed9-e7fc9de7a8c2
+https://github.com/user-attachments/assets/fbf48128-64d8-4d2d-a8bb-2c6fb6b0d824
 
 **32 digits**, constrained by the regex `[0-9]{32}`:
 
-https://github.com/user-attachments/assets/e0e805ad-8085-4640-b515-620c59d7c744
+https://github.com/user-attachments/assets/9b61be46-bc80-4251-b244-2369a3432fec
 
 ## Measured performance
 
