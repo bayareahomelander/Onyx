@@ -468,6 +468,9 @@ pub enum Scope {
     Array(ArrayState),
     /// parsing an enum value (one of a fixed set of allowed JSON values)
     Enum(EnumState),
+    /// whitespace since the last token, and its length in bytes. The next token
+    /// removes this scope, so the length tells no other states apart.
+    Whitespace(usize),
 }
 
 fn same_arc<T>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
@@ -536,6 +539,7 @@ fn same_stack(left: &[Scope], right: &[Scope]) -> bool {
                 (Scope::Enum(a), Scope::Enum(b)) => {
                     a.candidates == b.candidates && a.cursor == b.cursor
                 }
+                (Scope::Whitespace(a), Scope::Whitespace(b)) => a == b,
                 _ => false,
             })
 }
@@ -613,6 +617,7 @@ impl Hash for JsonScanKey {
                     (array.item_count, array.min_items, array.max_items).hash(state);
                 }
                 Scope::Enum(values) => (&values.candidates, values.cursor).hash(state),
+                Scope::Whitespace(length) => length.hash(state),
             }
         }
     }
@@ -693,6 +698,41 @@ impl JsonEngine {
     #[inline]
     fn is_whitespace(byte: u8) -> bool {
         matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+    }
+
+    /// Whether whitespace here only separates JSON tokens. In a string it is
+    /// content, and after a number it first has to end that number.
+    fn between_tokens(stack: &[Scope]) -> bool {
+        match stack.last() {
+            Some(Scope::Object { syntax_state, .. }) => *syntax_state != ObjectSyntaxState::InKey,
+            Some(Scope::Root | Scope::Array(_) | Scope::Whitespace(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// The most whitespace allowed in a row before or between JSON tokens, in
+    /// bytes: a line break, which can be "\r\n", and four columns of indentation
+    /// for each object and array around it. Pretty-printing needs no more, at any
+    /// depth.
+    ///
+    /// JSON sets no limit, so a model that the schema keeps from writing what it
+    /// wants can repeat whitespace until `max_tokens`. It may do that in one gap
+    /// after another, so each allows only what its own depth needs: one limit for
+    /// all would have to be 38 bytes to fit the same layout nine levels deep.
+    fn whitespace_limit(stack: &[Scope]) -> usize {
+        let around = |scope: &&Scope| matches!(scope, Scope::Object { .. } | Scope::Array(_));
+        2 + 4 * stack.iter().filter(around).count()
+    }
+
+    /// Add a byte of whitespace between tokens. Whether the limit allows it.
+    fn push_whitespace(stack: &mut Vec<Scope>) -> bool {
+        let limit = Self::whitespace_limit(stack);
+        if let Some(Scope::Whitespace(length)) = stack.last_mut() {
+            *length += 1;
+            return *length <= limit;
+        }
+        stack.push(Scope::Whitespace(1));
+        true
     }
 
     /// check if a byte ends a number (separator or structural char)
@@ -1078,20 +1118,26 @@ impl JsonEngine {
         forks: &mut Vec<Vec<Scope>>,
     ) -> bool {
         if stack.is_empty() {
+            // No token can follow this one, so its whitespace needs no limit.
             return Self::is_whitespace(byte);
         }
         loop {
+            if Self::is_whitespace(byte) && Self::between_tokens(stack) {
+                return Self::push_whitespace(stack);
+            }
             let scope = match stack.last_mut() {
                 Some(s) => s,
                 None => return false,
             };
 
             match scope {
-                Scope::Root => {
-                    if Self::is_whitespace(byte) {
-                        return true;
-                    }
+                Scope::Whitespace(_) => {
+                    stack.pop();
+                    // Re-process this byte with the scope it belongs to
+                    continue;
+                }
 
+                Scope::Root => {
                     stack.clear();
                     let root = Some(Arc::clone(root_value_blueprint));
                     return Self::open_value(stack, &root, byte, forks);
@@ -1107,9 +1153,6 @@ impl JsonEngine {
                 } => {
                     match syntax_state {
                         ObjectSyntaxState::ExpectKeyOrEnd | ObjectSyntaxState::ExpectKey => {
-                            if Self::is_whitespace(byte) {
-                                return true;
-                            }
                             if byte == b'"' {
                                 // only open a new key if at least one unused key exists
                                 let has_unused_key = blueprint
@@ -1162,9 +1205,6 @@ impl JsonEngine {
                         }
 
                         ObjectSyntaxState::ExpectColon => {
-                            if Self::is_whitespace(byte) {
-                                return true;
-                            }
                             if byte == b':' {
                                 used_keys.push(key_buffer.clone());
                                 // remove this key from missing required keys
@@ -1176,9 +1216,6 @@ impl JsonEngine {
                         }
 
                         ObjectSyntaxState::ExpectValue => {
-                            if Self::is_whitespace(byte) {
-                                return true;
-                            }
                             let property =
                                 blueprint.get_property(key_buffer).cloned().map(Arc::new);
                             *syntax_state = ObjectSyntaxState::ExpectCommaOrEnd;
@@ -1186,9 +1223,6 @@ impl JsonEngine {
                         }
 
                         ObjectSyntaxState::ExpectCommaOrEnd => {
-                            if Self::is_whitespace(byte) {
-                                return true;
-                            }
                             if byte == b',' {
                                 // only accept comma if there are unused keys to follow
                                 let has_unused_key = blueprint
@@ -1312,9 +1346,6 @@ impl JsonEngine {
                 Scope::Array(state) => {
                     match state.syntax_state {
                         ArraySyntaxState::ExpectValueOrEnd | ArraySyntaxState::ExpectValue => {
-                            if Self::is_whitespace(byte) {
-                                return true;
-                            }
                             if byte == b']' {
                                 if state.syntax_state == ArraySyntaxState::ExpectValue {
                                     return false;
@@ -1343,9 +1374,6 @@ impl JsonEngine {
                         }
 
                         ArraySyntaxState::ExpectCommaOrEnd => {
-                            if Self::is_whitespace(byte) {
-                                return true;
-                            }
                             if byte == b',' {
                                 // check maxitems before allowing more
                                 if let Some(max) = state.max_items {
@@ -1558,9 +1586,14 @@ mod tests {
             b"1,1".to_vec(),
             b"[1x".to_vec(),
             b"[1]".to_vec(),
+            // Whitespace that fits, or not, depending on what came before it.
+            b"\n ".to_vec(),
+            b"\n    10".to_vec(),
+            b"\n      ".to_vec(),
         ]);
         for (schema, document) in [
             (r#"{"type":"array","items":{"type":"integer"}}"#, "[1,10]"),
+            (r#"{"type":"array","items":{"type":"integer"}}"#, "[\n    1\n     ,10]"),
             (
                 r#"{"anyOf":[{"type":"array","items":{"type":"integer"}},{"type":"array","items":{"type":"string"}}]}"#,
                 "[1,10]",
@@ -2647,6 +2680,122 @@ mod tests {
                 "{doc} is not JSON"
             );
             assert!(accepts_complete(schema, doc), "rejected {doc} for {schema}");
+        }
+    }
+
+    /// This many bytes of whitespace, of every kind in turn.
+    fn whitespace(length: usize) -> String {
+        "\n \t\r".chars().cycle().take(length).collect()
+    }
+
+    /// Whether the engine takes a document split into tokens of this size.
+    fn accepts_in_tokens_of(schema: &str, document: &str, size: usize) -> bool {
+        let tokens: Vec<Vec<u8>> = document.as_bytes().chunks(size).map(<[u8]>::to_vec).collect();
+        let count = tokens.len();
+        let mut engine = JsonEngine::new(tokens, schema).unwrap();
+        (0..count).all(|token| engine.advance(token).is_ok()) && engine.is_finished()
+    }
+
+    #[test]
+    fn test_whitespace_is_limited_in_every_gap() {
+        // After 12, one reading is in an open number and another at the end of a
+        // listed value; whitespace ends each in its own way.
+        let schema = r#"{"type":"object","properties":{"a":{"type":"array","items":{"anyOf":[{"type":"integer"},{"enum":[1,12]},{"type":"object","properties":{"b":{"type":"string"}}},{"type":"array"}]}},"c":{"type":"boolean"}}}"#;
+        let tokens = [
+            "{", "\"a\"", ":", "[", "12", ",", "{", "\"b\"", ":", "\"x  y\"", "}", ",", "[", "]", ",",
+            "{", "}", "]", ",", "\"c\"", ":", "true", "}",
+        ];
+        let mut depth = 0;
+        let mut padded = String::new();
+        for (index, token) in tokens.iter().enumerate() {
+            let (before, after) = (tokens[..index].concat(), tokens[index..].concat());
+            let limit = 2 + 4 * depth;
+            let full = whitespace(limit);
+            // With the gap full, the next token is still there to go on with.
+            assert!(accepts_complete(schema, format!("{before}{full}{after}")), "{before}");
+            let over = format!("{before}{}{after}", whitespace(limit + 1));
+            assert_eq!(rejected_at(schema, &over), Some(before.len() + limit), "{before}");
+            assert!(!accepts_in_tokens_of(schema, &over, over.len()), "{before}");
+            // It is valid JSON all the same.
+            assert!(crate::validate_json_output(schema, &over).is_ok(), "{before}");
+
+            padded += &(full + token);
+            match *token {
+                "{" | "[" => depth += 1,
+                "}" | "]" => depth -= 1,
+                _ => {}
+            }
+        }
+        // Every gap has a limit of its own, however the tokens divide them.
+        for size in [1, 2, 3, 7, padded.len()] {
+            assert!(accepts_in_tokens_of(schema, &padded, size), "{size}");
+        }
+    }
+
+    #[test]
+    fn test_whitespace_limit_counts_across_tokens() {
+        // Token n is n bytes of whitespace, and token 10 + n is that and a quote.
+        let mut vocab = vec![b"{".to_vec()];
+        vocab.extend((1..10).map(|length| whitespace(length).into_bytes()));
+        vocab.extend((0..10).map(|length| (whitespace(length) + "\"").into_bytes()));
+        for first in 0..=6 {
+            for second in 0..=6 - first {
+                let mut engine = JsonEngine::new(vocab.clone(), INT_OBJECT).unwrap();
+                engine.advance(0).unwrap();
+                for length in [first, second].into_iter().filter(|&length| length > 0) {
+                    engine.advance(length).unwrap();
+                }
+                // Six bytes fit in an object that nothing else is around.
+                let left = 6 - first - second;
+                let expected: Vec<usize> = (1..=left).chain(10..=10 + left).collect();
+                assert_eq!(engine.get_valid_tokens(), expected, "{first} {second}");
+                assert!(engine.advance(left + 1).is_err());
+            }
+        }
+        // Whitespace after the document ends it, so it cannot be repeated.
+        let vocab = vec![(String::from("{}") + &whitespace(99)).into_bytes(), b" ".to_vec()];
+        let mut engine = JsonEngine::new(vocab, INT_OBJECT).unwrap();
+        engine.advance(0).unwrap();
+        assert!(engine.is_finished());
+        assert!(engine.get_valid_tokens().is_empty());
+    }
+
+    #[test]
+    fn test_pretty_printed_documents_are_accepted_at_any_depth() {
+        let mut schema = serde_json::json!({"type": "integer"});
+        let mut value = serde_json::json!(1);
+        for _ in 0..6 {
+            schema = serde_json::json!({"type": "array", "items": {"type": "object", "properties": {
+                "a": schema, "b": {"type": "array", "items": {"type": "string"}}}}});
+            value = serde_json::json!([{"a": value, "b": ["x", ""]}, {"b": []}, {}]);
+        }
+        let pretty = serde_json::to_string_pretty(&value).unwrap();
+        for unit in ["  ", "    ", "\t"] {
+            for line_break in ["\n", "\r\n"] {
+                let lines = pretty.lines().map(|line| {
+                    let text = line.trim_start();
+                    unit.repeat((line.len() - text.len()) / 2) + text
+                });
+                let document = lines.collect::<Vec<_>>().join(line_break);
+                for size in [1, 5, document.len()] {
+                    assert!(accepts_in_tokens_of(&schema.to_string(), &document, size), "{document}");
+                }
+            }
+        }
+        // An empty line, or a space before the line break, also fits.
+        for document in ["{\n\n    \"a\": 1,\n\n    \"b\": 2\n\n}", "{ \n    \"a\": 1, \n    \"b\": 2 \n}"] {
+            assert!(accepts_complete(INT_OBJECT, document), "{document:?}");
+        }
+    }
+
+    #[test]
+    fn test_whitespace_in_strings_is_not_limited() {
+        let (key, text) = (" ".repeat(50), " ".repeat(200));
+        let schema = serde_json::json!({"type": "object", "properties": {
+            &key: {"anyOf": [{"type": "string"}, {"enum": [format!("a{text}b")]}]}}});
+        for value in [text.clone(), format!("a{text}b"), "\n\t".repeat(50)] {
+            let document = serde_json::json!({&key: value}).to_string();
+            assert!(accepts_complete(&schema.to_string(), &document), "{document}");
         }
     }
 

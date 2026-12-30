@@ -644,6 +644,9 @@ mod tests {
             b"]}".to_vec(),
             b"}]".to_vec(),
             Vec::new(),
+            b"\n  ".to_vec(),
+            b"      ".to_vec(),
+            b",\n    \"".to_vec(),
         ]);
         vocabulary
     }
@@ -697,6 +700,12 @@ mod tests {
                 true,
             ),
             ("(ab|a)+c?", "abaabc", false),
+            // Whitespace that runs up to its limit, and shorter runs in the same places.
+            (
+                r#"{"type":"array","items":{"type":"object","properties":{"a":{"type":"integer"},"b":{"anyOf":[{"enum":[1,12]},{"type":"number"}]}}}}"#,
+                "\n\n[\n     {\n         \"a\"          : 1,\n    \"b\": 12       }  , {\"a\" :1, \"b\":\t1}\r\n]",
+                true,
+            ),
         ];
         for (grammar, document, json) in cases {
             let (mut fresh, mut fresh_state) = compiled(0, grammar, json);
@@ -741,6 +750,36 @@ mod tests {
         // recheck agrees, so every position reuses the first scan.
         assert_eq!(ids.len(), 6);
         assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+    }
+
+    #[test]
+    fn whitespace_splits_scans_only_in_its_own_gap() {
+        let schema = r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}}}"#;
+        let (mut constraint, start) = compiled(256, schema, true);
+        let mut scan_after = |text: &str| {
+            let mut state = start;
+            for byte in text.bytes() {
+                state = constraint.advance_state(state, byte as usize).unwrap();
+            }
+            constraint.scan_valid_tokens(state).unwrap()
+        };
+        // Compact and pretty-printed output share every scan outside the gaps.
+        for (compact, pretty) in [
+            ("{", "\n{"),
+            ("{\"", "{\n    \""),
+            ("{\"a\"", "{\n  \"a\""),
+            ("{\"a\":", "{\n  \"a\" :"),
+            ("{\"a\":\"x", "{\n  \"a\": \"x"),
+            ("{\"a\":\"x\",\"b\":1", "{\n\t\"a\": \"x\",\n\t\"b\": 1"),
+        ] {
+            assert_eq!(scan_after(compact), scan_after(pretty), "{pretty:?}");
+        }
+        // Within one, repeated visits do, and fewer tokens fit as it fills up.
+        let gaps: Vec<_> = (0..=6).map(|length| scan_after(&format!("{{{}", " ".repeat(length)))).collect();
+        assert_eq!(gaps[3], scan_after("{\n\t "));
+        assert!(gaps.windows(2).all(|pair| pair[0].0 != pair[1].0 && pair[0].1 >= pair[1].1), "{gaps:?}");
+        // At the limit only the closing brace and the start of a key are left.
+        assert_eq!(gaps[6].1, 2);
     }
 
     #[test]

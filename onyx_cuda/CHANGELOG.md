@@ -25,6 +25,15 @@
 
 ### Fixes
 
+- JSON Schema output no longer stalls on blank space. JSON allows any amount of
+  it outside strings, so a model that the schema kept from writing what it wanted
+  could repeat spaces and line breaks until `max_tokens` and return no JSON.
+  Until the document is complete, at most two such characters may now follow one
+  another, plus four for each object or list they are in, which still fits
+  pretty-printed output. With `Qwen2.5-1.5B-Instruct`, the prompt "Invent a
+  person." and a schema with a name and an age, 18 of 18 runs now finish with
+  valid JSON, up from 2. The JSON cases of the 48-case benchmark give the same
+  output as before.
 - A schema `pattern` may now use `(` and `?` inside a character class, as in
   `[(?]`, where they are ordinary characters. Such patterns previously returned
   HTTP 400 as unsupported groups.
