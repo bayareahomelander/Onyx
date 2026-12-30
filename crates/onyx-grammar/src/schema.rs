@@ -9,7 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::constraint::ConstraintError;
-use crate::regex_engine::StringPattern;
+use crate::formats::Format;
+use crate::regex_engine::{check_string_satisfiable, StringPattern};
 
 fn invalid(path: &str, message: impl std::fmt::Display) -> ConstraintError {
     ConstraintError::CompilationError(format!("JSON schema {path}: {message}"))
@@ -88,23 +89,69 @@ pub fn prepare_schema_compiling(
     Ok(schema)
 }
 
-/// The compiled string patterns of one schema, by normalized pattern and
-/// length limits: each distinct pattern is compiled once, however often
-/// references repeat it.
+/// The schema's `format`, if it has one.
+fn string_format(schema: &Value) -> Result<Option<&'static Format>, String> {
+    let Some(name) = schema.get("format") else {
+        return Ok(None);
+    };
+    Format::named(name.as_str().ok_or("format must be a string")?).map(Some)
+}
+
+/// What a schema asks of a string.
+struct StringRule {
+    format: Option<&'static Format>,
+    /// Normalized.
+    pattern: Option<String>,
+    min_length: Option<usize>,
+    /// The schema's maxLength, or its format's own limit if that is lower.
+    max_length: Option<usize>,
+}
+
+impl StringRule {
+    fn from_schema(schema: &Value) -> Result<Self, String> {
+        let format = string_format(schema)?;
+        let pattern = match schema.get("pattern") {
+            None => None,
+            Some(pattern) => Some(
+                schema_pattern(pattern.as_str().ok_or("pattern must be a string")?)
+                    .map_err(|error| error.to_string())?,
+            ),
+        };
+        let length = |key| schema.get(key).and_then(Value::as_u64).map(|n| n as usize);
+        Ok(Self {
+            format,
+            pattern,
+            min_length: length("minLength"),
+            max_length: length("maxLength")
+                .into_iter()
+                .chain(format.and_then(|format| format.max_length))
+                .min(),
+        })
+    }
+
+    /// Whether more than the length is restricted, which takes a DFA to follow.
+    fn restricts_text(&self) -> bool {
+        self.format.is_some() || self.pattern.is_some()
+    }
+}
+
+/// The compiled string patterns and formats of one schema, by format,
+/// normalized pattern and length limits: each distinct one is compiled once,
+/// however often references repeat it.
 #[derive(Default)]
-pub struct StringPatterns(HashMap<(String, Option<usize>, Option<usize>), Arc<StringPattern>>);
+pub struct StringPatterns(HashMap<StringKey, Arc<StringPattern>>);
+
+type StringKey = (Option<&'static str>, String, Option<usize>, Option<usize>);
 
 impl StringPatterns {
-    fn compile(
-        &mut self,
-        normalized: String,
-        min_length: Option<usize>,
-        max_length: Option<usize>,
-    ) -> Result<Arc<StringPattern>, String> {
-        match self.0.entry((normalized, min_length, max_length)) {
+    fn compile(&mut self, rule: StringRule) -> Result<Arc<StringPattern>, String> {
+        let StringRule { format, pattern, min_length, max_length } = rule;
+        let name = format.map(|format| format.name);
+        match self.0.entry((name, pattern.unwrap_or_default(), min_length, max_length)) {
             Entry::Occupied(entry) => Ok(Arc::clone(entry.get())),
             Entry::Vacant(entry) => {
-                let pattern = StringPattern::compile(&entry.key().0, min_length, max_length)?;
+                let pattern =
+                    StringPattern::compile(format, &entry.key().1, min_length, max_length)?;
                 Ok(Arc::clone(entry.insert(Arc::new(pattern))))
             }
         }
@@ -507,8 +554,8 @@ pub fn validate_schema(schema: &Value, path: &str) -> Result<(), ConstraintError
     validate_node(schema, path, &mut None)
 }
 
-/// With `patterns`, each string pattern is compiled whole and kept; without,
-/// only its satisfiability is checked.
+/// With `patterns`, each string pattern or format is compiled whole and kept;
+/// without, only its satisfiability is checked.
 fn validate_node(
     schema: &Value,
     path: &str,
@@ -527,6 +574,7 @@ fn validate_node(
                 | "items"
                 | "enum"
                 | "pattern"
+                | "format"
                 | "minLength"
                 | "maxLength"
                 | "minItems"
@@ -592,6 +640,8 @@ fn validate_node(
             }
         }
     }
+    // Before the type: an integer's `int64` is best reported as an unsupported format.
+    string_format(schema).map_err(|e| invalid(path, e))?;
     let types = SchemaType::types_from_value(schema);
     for (kind, keys) in [
         (
@@ -601,7 +651,7 @@ fn validate_node(
         (SchemaType::Array, &["items", "minItems", "maxItems"][..]),
         (
             SchemaType::String,
-            &["pattern", "minLength", "maxLength"][..],
+            &["pattern", "format", "minLength", "maxLength"][..],
         ),
         (SchemaType::Integer, &RANGE_KEYS[..]),
     ] {
@@ -684,19 +734,15 @@ fn validate_node(
     if IntegerRange::from_schema(schema).is_some_and(|range| range.is_empty()) {
         return Err(invalid(path, "no whole number is within the range"));
     }
-    if let Some(pattern) = schema.get("pattern") {
-        let pattern = pattern
-            .as_str()
-            .ok_or_else(|| invalid(path, "pattern must be a string"))?;
-        let normalized = schema_pattern(pattern).map_err(|e| invalid(path, e))?;
-        let length = |key| schema.get(key).and_then(Value::as_u64).map(|n| n as usize);
-        let (min_length, max_length) = (length("minLength"), length("maxLength"));
+    let rule = StringRule::from_schema(schema).map_err(|e| invalid(path, e))?;
+    if rule.restricts_text() {
         match patterns {
-            Some(patterns) => patterns.compile(normalized, min_length, max_length).map(drop),
-            None => crate::regex_engine::check_pattern_satisfiable(
-                &normalized,
-                min_length,
-                max_length,
+            Some(patterns) => patterns.compile(rule).map(drop),
+            None => check_string_satisfiable(
+                rule.format,
+                &rule.pattern.unwrap_or_default(),
+                rule.min_length,
+                rule.max_length,
             ),
         }
         .map_err(|e| invalid(path, e))?;
@@ -848,7 +894,13 @@ fn exclusive(left: &Value, right: &Value) -> bool {
                             .zip(right.get("items"))
                             .is_some_and(|(left, right)| exclusive(left, right)))
             }
-            SchemaType::String => lengths_exclusive(left, right, "minLength", "maxLength"),
+            SchemaType::String => {
+                let format = |schema| string_format(schema).ok().flatten();
+                lengths_exclusive(left, right, "minLength", "maxLength")
+                    || format(left)
+                        .zip(format(right))
+                        .is_some_and(|(left, right)| left.excludes(right))
+            }
             // Only schemas whose numbers are all integers have a range.
             SchemaType::Number => IntegerRange::from_schema(left)
                 .zip(IntegerRange::from_schema(right))
@@ -1026,6 +1078,9 @@ pub fn value_matches_schema(value: &Value, schema: &Value) -> bool {
                 return false;
             }
         }
+        if !string_format(schema).is_ok_and(|format| format.map_or(true, |f| f.allows(text))) {
+            return false;
+        }
     }
     if let Some(items) = value.as_array() {
         let length = items.len() as u64;
@@ -1149,7 +1204,7 @@ pub struct PropertyBlueprint {
     pub required: bool,
     /// for enums: allowed values (serialized json bytes)
     pub enum_values: Option<Vec<Vec<u8>>>,
-    /// for strings: shared compiled pattern, its length limits and completion distances
+    /// for strings: shared compiled pattern or format, its length limits and completion distances
     pub pattern: Option<Arc<StringPattern>>,
     /// for strings: min char count
     pub min_length: Option<usize>,
@@ -1237,24 +1292,15 @@ impl PropertyBlueprint {
         // parse enum values if present
         let enum_values = value.get("enum").map(|_| enum_candidates(value));
 
-        // parse string length constraints
-        let min_length = value
-            .get("minLength")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize);
-        let max_length = value
-            .get("maxLength")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize);
+        // parse string constraints
+        let rule = StringRule::from_schema(value).expect("validated string rule");
+        let (min_length, max_length) = (rule.min_length, rule.max_length);
 
         // Share compilation and completion distances across candidate tokens,
         // parser clones, repeated array items and repeated references.
-        let pattern = value.get("pattern").and_then(Value::as_str).map(|pattern| {
-            let normalized = schema_pattern(pattern).expect("validated pattern");
-            patterns
-                .compile(normalized, min_length, max_length)
-                .expect("validated pattern")
-        });
+        let pattern = rule
+            .restricts_text()
+            .then(|| patterns.compile(rule).expect("validated string rule"));
 
         // parse array length constraints
         let min_items = value
@@ -1444,6 +1490,105 @@ mod tests {
         ] {
             assert_eq!(value_matches_schema(&value, &one_of), one, "{value}");
             assert_eq!(value_matches_schema(&value, &any_of), any, "{value}");
+        }
+    }
+
+    #[test]
+    fn test_format_must_be_supported_and_describe_a_string() {
+        let supported = "supported formats are date, time, date-time, duration, email, hostname, ipv4, ipv6, uuid";
+        for (schema, message) in [
+            (json!({"type": "string", "format": "uri"}), "unsupported format 'uri'; "),
+            (json!({"type": "string", "format": "uri"}), supported),
+            (json!({"type": "string", "format": "uuid4"}), supported),
+            (json!({"type": "string", "format": "Date"}), supported),
+            (json!({"type": "string", "format": ""}), supported),
+            (json!({"type": "integer", "format": "int64"}), "unsupported format 'int64'; "),
+            (json!({"type": "string", "format": null}), "format must be a string"),
+            (json!({"type": "string", "format": ["date"]}), "format must be a string"),
+            (json!({"type": "integer", "format": "date"}), "require an explicit String type"),
+            (json!({"format": "date"}), "require an explicit String type"),
+            (json!({"anyOf": [{"type": "null"}], "format": "date"}), "anyOf cannot be combined with 'format'"),
+            (
+                json!({"type": "array", "items": {"type": "string", "format": "binary"}}),
+                "$.items: unsupported format 'binary'",
+            ),
+        ] {
+            let error = prepare_schema(&schema).unwrap_err().to_string();
+            assert!(error.contains(message), "{schema}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_format_combines_with_lengths_and_patterns() {
+        for (schema, reason) in [
+            (json!({"type": ["string", "null"], "format": "date"}), None),
+            (json!({"type": "string", "format": "date", "minLength": 10, "maxLength": 10}), None),
+            (json!({"type": "string", "format": "hostname", "minLength": 253}), None),
+            (json!({"type": "string", "format": "date", "pattern": "^20"}), None),
+            (json!({"type": "string", "format": "date", "pattern": ""}), None),
+            (json!({"type": "string", "format": "ipv4", "pattern": "^10\\.", "maxLength": 8}), None),
+            (
+                json!({"type": "string", "format": "date", "maxLength": 9}),
+                Some("format 'date' needs at least 10 characters, more than maxLength"),
+            ),
+            (
+                json!({"type": "string", "format": "uuid", "minLength": 37}),
+                Some("format 'uuid' cannot match a string within minLength and maxLength"),
+            ),
+            (
+                json!({"type": "string", "format": "hostname", "minLength": 254}),
+                Some("format 'hostname' cannot match a string within minLength and maxLength"),
+            ),
+            (
+                // A full time has an offset, which this pattern leaves no room for.
+                json!({"type": "string", "format": "time", "pattern": "^\\d\\d:\\d\\d:\\d\\d$"}),
+                Some("pattern with format 'time' can never match"),
+            ),
+            (
+                json!({"type": "string", "format": "ipv4", "pattern": "^255\\.", "maxLength": 8}),
+                Some("pattern with format 'ipv4' needs at least 9 characters, more than maxLength"),
+            ),
+            (json!({"type": "string", "format": "date", "pattern": "("}), Some("Failed to compile regex")),
+        ] {
+            let error = prepare_schema(&schema).err().map(|error| error.to_string());
+            match reason {
+                None => assert_eq!(error, None, "{schema}"),
+                Some(reason) => assert!(error.as_ref().is_some_and(|e| e.contains(reason)), "{schema}: {error:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_values_are_checked_against_the_standard_format() {
+        let schema = json!({"type": ["string", "integer"], "format": "email", "enum": ["a@localhost", "a", 5]});
+        for (value, expected) in [(json!("a@localhost"), true), (json!("a"), false), (json!(5), true)] {
+            assert_eq!(value_matches_schema(&value, &schema), expected, "{value}");
+        }
+        let error = prepare_schema(&json!({"type": "string", "format": "date", "const": "2023-02-29"}));
+        assert!(error.unwrap_err().to_string().contains("enum has no value satisfying"));
+        // An unchecked schema's unknown format allows nothing.
+        assert!(!value_matches_schema(&json!("a"), &json!({"type": "string", "format": "uri"})));
+    }
+
+    #[test]
+    fn test_one_of_branches_can_differ_by_format() {
+        let format = |name: &str| json!({"type": "string", "format": name});
+        for (left, right, excluded) in [
+            (format("date"), format("date-time"), true),
+            (format("date"), format("date"), false),
+            (format("hostname"), format("ipv6"), true),
+            (format("hostname"), format("ipv4"), false),
+            (format("date"), json!({"type": "string"}), false),
+            (format("date"), json!({"type": "string", "pattern": "^x$"}), false),
+            (format("date"), json!({"const": "unknown"}), true),
+            (format("date"), json!({"const": "2024-01-01"}), false),
+            // Never generated for the format, but valid, so it matches both.
+            (format("email"), json!({"const": "a@localhost"}), false),
+        ] {
+            for branches in [json!([left, right]), json!([right, left])] {
+                let verdict = prepare_schema(&json!({ "oneOf": branches }));
+                assert_eq!(verdict.is_ok(), excluded, "{branches}");
+            }
         }
     }
 
