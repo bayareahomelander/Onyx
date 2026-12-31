@@ -38,6 +38,7 @@ from transformers.models.qwen2 import modeling_qwen2 as qwen2
 from transformers.models.qwen3 import modeling_qwen3 as qwen3
 
 from onyx_cuda.cache import CacheState, snapshot_cache
+from onyx_cuda.device import graph_capture_setup
 from onyx_cuda.masking import TokenMask
 from onyx_cuda.prefill import prefill
 
@@ -357,7 +358,7 @@ class GraphReplayBackend:
         self._bmm_widths = frozenset()
         started = time.perf_counter()
         try:
-            with torch.cuda.device(self.device), torch.inference_mode():
+            with graph_capture_setup(), torch.cuda.device(self.device), torch.inference_mode():
                 bmm_widths = _probe_bmm_widths(model, self.device, _STAGE_REPLAY_WIDTHS)
                 if set(_REPLAY_WIDTHS).issubset(bmm_widths):
                     self.strategy = "bmm"

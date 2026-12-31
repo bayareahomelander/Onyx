@@ -44,8 +44,7 @@ on a 22 GiB GPU. The draft runs as CUDA graphs and keeps proposing tokens, up to
 23 a round, while it stays confident. On the validated RTX 2080 Ti, where graph
 recovery is the default, it achieved **1.973x aggregate target-only speed**
 across 48 cases (**1.682x** with scalar recovery), with outputs identical to
-target-only generation. Draft graphs add about 5 seconds of startup and graph
-recovery about 20 seconds; see
+target-only generation. Preparing the graphs adds about 3 seconds of startup; see
 [CUDA performance and limitations](onyx_cuda/README.md#measured-performance).
 
 ## Example

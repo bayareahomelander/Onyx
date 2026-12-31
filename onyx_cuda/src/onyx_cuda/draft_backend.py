@@ -30,6 +30,7 @@ from transformers.models.qwen2 import modeling_qwen2 as qwen2
 from transformers.models.qwen3 import modeling_qwen3 as qwen3
 
 from onyx_cuda._draft_triton import triton_available
+from onyx_cuda.device import graph_capture_setup
 from onyx_cuda.masking import TokenMask, apply_grammar_mask
 
 _lifecycle_lock = threading.RLock()
@@ -188,7 +189,7 @@ class GraphDraftBackend:
         self.closed = False
         started = time.perf_counter()
         try:
-            with torch.cuda.device(self.device), torch.inference_mode():
+            with graph_capture_setup(), torch.cuda.device(self.device), torch.inference_mode():
                 want_triton = triton_available(self.head_dim)
                 if want_triton:
                     try:

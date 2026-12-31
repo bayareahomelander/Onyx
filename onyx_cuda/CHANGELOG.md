@@ -40,6 +40,11 @@
 
 ### Changes
 
+- Preparing CUDA graphs at startup is much faster: 2.6 s instead of 26.5 s for the
+  default models on an RTX 2080 Ti, and 3.3 s instead of 23.1 s for
+  `Qwen2.5-1.5B-Instruct` + `Qwen2.5-0.5B-Instruct` on an RTX 4050. PyTorch collects
+  garbage before every graph capture, and each collection walked every object in
+  the process. Setup now freezes existing objects first.
 - Compiling a request's regex or JSON Schema no longer stalls the server. It
   runs in a worker thread, and the native engine releases the Python GIL while
   it builds DFAs, scans the vocabulary, and validates, so other requests and
