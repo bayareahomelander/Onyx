@@ -101,33 +101,57 @@ def _matched_stop_length(token_ids: list[int], stop_sequences: list[list[int]]) 
 _MIN_TEMPERATURE = torch.finfo(torch.float32).tiny
 
 
-def _sample_token(
-    logits: torch.Tensor,
-    temperature: float,
-    top_p: float,
-    generator: torch.Generator | None,
-) -> torch.Tensor:
-    if temperature == 0:
-        return logits.argmax(dim=-1)
+class TokenSampler:
+    """Sample tokens at a positive temperature, with one noise row per output position.
 
-    # Scale each logit's distance from the largest, which is never positive, so
-    # no positive temperature overflows to infinity. NaN probabilities would trip
-    # a CUDA device-side assert that breaks every later request in the process.
-    # The floor keeps a tiny temperature from rounding to zero in float32.
-    logits = logits.float()
-    distances = logits - logits.amax(dim=-1, keepdim=True)
-    probabilities = torch.softmax(distances / max(temperature, _MIN_TEMPERATURE), dim=-1)
-    if top_p < 1:
-        sorted_probabilities, sorted_indices = probabilities.sort(dim=-1, descending=True)
-        cumulative_probabilities = sorted_probabilities.cumsum(dim=-1)
-        sorted_probabilities.masked_fill_(
-            cumulative_probabilities - sorted_probabilities >= top_p, 0
-        )
-        sorted_probabilities /= sorted_probabilities.sum(dim=-1, keepdim=True)
-        sampled_index = torch.multinomial(sorted_probabilities, 1, generator=generator)
-        return sorted_indices.gather(-1, sampled_index).squeeze(-1)
+    A token is the argmax of probability over exponential noise, which is also
+    how torch.multinomial draws one. Rows are drawn in position order and
+    indexed by token ID, so a seed gives a position the same noise whether the
+    target decodes it alone or verifies it among several draft proposals.
+    """
 
-    return torch.multinomial(probabilities, 1, generator=generator).squeeze(-1)
+    def __init__(self, temperature: float, top_p: float, seed: int | None, device: torch.device):
+        # The floor keeps a tiny temperature from rounding to zero in float32.
+        self._temperature = max(temperature, _MIN_TEMPERATURE)
+        self._top_p = top_p
+        self._generator = None
+        if seed is not None:
+            self._generator = torch.Generator(device=device)
+            self._generator.manual_seed(seed)
+        self._noise: dict[int, torch.Tensor] = {}
+        self._drawn = 0
+
+    def select(self, logits: torch.Tensor, position: int) -> torch.Tensor:
+        """Sample a token ID for each row of logits, the outputs from position on."""
+        probabilities = self._probabilities(logits)
+        end = position + logits.shape[0]
+        for index in range(self._drawn, end):
+            row = torch.empty_like(probabilities[0])
+            self._noise[index] = row.exponential_(generator=self._generator)
+        self._drawn = max(self._drawn, end)
+        # Earlier outputs are final. Later ones are sampled again after a
+        # rejected proposal, with the same noise and corrected logits.
+        self._noise = {index: row for index, row in self._noise.items() if index >= position}
+        noise = torch.stack([self._noise[index] for index in range(position, end)])
+        return (probabilities / noise).argmax(dim=-1)
+
+    def _probabilities(self, logits: torch.Tensor) -> torch.Tensor:
+        # Scale each logit's distance from the largest, which is never positive,
+        # so no positive temperature overflows to infinity or NaN.
+        logits = logits.float()
+        distances = logits - logits.amax(dim=-1, keepdim=True)
+        probabilities = torch.softmax(distances / self._temperature, dim=-1)
+        if self._top_p < 1:
+            ordered, indices = probabilities.sort(dim=-1, descending=True)
+            outside = ordered.cumsum(dim=-1) - ordered >= self._top_p
+            outside = torch.empty_like(outside).scatter_(-1, indices, outside)
+            probabilities = probabilities.masked_fill(outside, 0)
+        return probabilities
+
+
+def select_tokens(logits: torch.Tensor, sampler: TokenSampler | None, position: int) -> torch.Tensor:
+    """Select a token ID for each row of logits: the greedy one, or one sampled for its position."""
+    return logits.argmax(dim=-1) if sampler is None else sampler.select(logits, position)
 
 
 def _validate_generation_options(
@@ -416,11 +440,7 @@ def generate_token_events(
                 valid_token_enumeration_seconds = 0.0
                 mask_transfer_seconds = 0.0
 
-        generator = None
-        if temperature > 0 and seed is not None:
-            generator = torch.Generator(device=logits.device)
-            generator.manual_seed(seed)
-
+        sampler = TokenSampler(temperature, top_p, seed, logits.device) if temperature > 0 else None
         for step in range(max_tokens):
             token_id = None
             if constraint is not None:
@@ -432,7 +452,7 @@ def generate_token_events(
                 if measure:
                     torch.cuda.synchronize(logits.device)
                     mask_started_at = time.perf_counter()
-                if temperature == 0:
+                if sampler is None:
                     token_id = grammar_argmax(logits, grammar_choices)
                 else:
                     logits = apply_grammar_mask(logits, grammar_choices)
@@ -442,7 +462,7 @@ def generate_token_events(
                     mask_transfer_seconds += time.perf_counter() - mask_started_at
 
             if token_id is None:
-                token_id = _sample_token(logits, temperature, top_p, generator)
+                token_id = select_tokens(logits, sampler, step)
             token = token_id.item()
             if time_to_first_token is None:
                 time_to_first_token = time.perf_counter() - started_at

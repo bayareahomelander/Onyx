@@ -27,6 +27,12 @@ def select_and_check_unconstrained(logits: torch.Tensor) -> tuple[list[int], lis
     return tokens, [bool(flag) for flag in flags]
 
 
+def mask_rows(logits: torch.Tensor, masks) -> torch.Tensor:
+    """Apply one TokenMask to each verified position, in order."""
+    blocked = torch.stack([mask.blocked for mask in masks])
+    return logits[0, : len(masks)].masked_fill(blocked, -torch.inf)
+
+
 def select_and_check_masked(
     logits: torch.Tensor, masks, *, check_ambiguity: bool
 ) -> tuple[list[int], list[bool]]:
@@ -34,8 +40,7 @@ def select_and_check_masked(
     count = len(masks)
     if count == 0:
         return [], []
-    blocked = torch.stack([mask.blocked for mask in masks])
-    masked = logits[0, :count].masked_fill(blocked, -torch.inf)
+    masked = mask_rows(logits, masks)
     has_ambiguous_candidate = (
         check_ambiguity
         and logits.dtype in (torch.float16, torch.bfloat16)
@@ -97,7 +102,7 @@ class GreedyCheckpoint:
     """
 
     def __init__(self, model, prompt_ids, constraint, live_states, *,
-                 eos_token_ids=(), measure=False):
+                 eos_token_ids=(), measure=False, disabled=False):
         self.model = model
         self.prompt_ids = prompt_ids
         self.constraint = constraint
@@ -117,7 +122,7 @@ class GreedyCheckpoint:
         self.skipped_proposal_tokens = 0
         self.chunked_history_tokens = 0
         self.graph_replay_fallbacks = 0
-        self.disabled = bool(getattr(model, "_onyx_replay_disabled", False))
+        self.disabled = disabled or bool(getattr(model, "_onyx_replay_disabled", False))
         self.replay_backend = None if self.disabled else getattr(model, "_onyx_replay_backend", None)
 
     def _start(self):

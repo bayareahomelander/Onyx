@@ -369,19 +369,19 @@ def test_load_model_prompt_prefill_and_generation_on_cuda(monkeypatch, record_mo
             self.active_states.remove(state)
 
     monkeypatch.setattr(_rust, "GrammarConstraint", TrackingConstraint)
-    sample_token = generation_module._sample_token
+    select_tokens = generation_module.select_tokens
 
-    def checked_sample_token(logits, temperature, top_p, generator):
+    def checked_select_tokens(logits, sampler, position):
         if not tracked_constraints or not tracked_constraints[-1].active_states:
-            return sample_token(logits, temperature, top_p, generator)
+            return select_tokens(logits, sampler, position)
         valid_token_ids = tracked_constraints[-1].valid_token_ids
         assert valid_token_ids is not None
         assert torch.isneginf(logits).sum().item() == (
             logits.numel() - len(valid_token_ids)
         )
-        return sample_token(logits, temperature, top_p, generator)
+        return select_tokens(logits, sampler, position)
 
-    monkeypatch.setattr(generation_module, "_sample_token", checked_sample_token)
+    monkeypatch.setattr(generation_module, "select_tokens", checked_select_tokens)
     constrained = []
     for pattern in ["CUDA", "Ready"]:
         completed = generate_tokens(

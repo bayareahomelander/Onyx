@@ -1,4 +1,5 @@
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -423,7 +424,7 @@ def test_closing_event_iterator_releases_grammar(monkeypatch):
     assert not grammar.active_states
 
 
-def test_sampled_speculation_forwards_grammar_to_target(monkeypatch):
+def test_gamma_zero_forwards_sampling_and_grammar_to_the_target_loop(monkeypatch):
     vocabulary = TokenByteVocabulary([b"x"], 0, 0)
     expected = GenerationResult([0], object(), "length")
     captured = {}
@@ -439,7 +440,7 @@ def test_sampled_speculation_forwards_grammar_to_target(monkeypatch):
         object(),
         [0],
         max_tokens=1,
-        gamma=1,
+        gamma=0,
         eos_token_ids=[],
         temperature=0.8,
         regex=None,
@@ -451,6 +452,7 @@ def test_sampled_speculation_forwards_grammar_to_target(monkeypatch):
     assert captured["regex"] is None
     assert captured["token_byte_vocabulary"] is vocabulary
     assert captured["json_schema"] == '{"type":"string"}'
+    assert captured["temperature"] == 0.8
     assert captured["measure"] is False
 
     captured.clear()
@@ -460,7 +462,7 @@ def test_sampled_speculation_forwards_grammar_to_target(monkeypatch):
             object(),
             [0],
             max_tokens=1,
-            gamma=1,
+            gamma=0,
             eos_token_ids=[],
             temperature=0.8,
             regex=None,
@@ -1068,38 +1070,41 @@ def test_real_speculation_matches_target_oracle_and_rejects_cleanly(gpu_model_se
                 assert speculative.timings.verify_seconds > 0
                 assert speculative.timings.mask_seconds == 0
 
-    sampled_oracle = generate_tokens(
-        pair.target.model,
-        prompt.token_ids,
-        max_tokens=8,
-        eos_token_ids=eos_token_id,
-        temperature=0.8,
-        top_p=0.9,
-        seed=1234,
-    )
-    sampled_speculative, sampled_text = _result_from_events(
-        generate_speculative_events(
-            pair.draft.model,
-            pair.target.model,
-            prompt.token_ids,
-            max_tokens=8,
-            gamma=4,
-            eos_token_ids=eos_token_id,
-            temperature=0.8,
-            top_p=0.9,
-            seed=1234,
-        ),
-        pair.target.tokenizer,
-    )
-    assert sampled_speculative.token_ids == sampled_oracle.token_ids
-    assert sampled_speculative.finish_reason == sampled_oracle.finish_reason
-    assert sampled_text == pair.target.tokenizer.decode(
-        sampled_oracle.token_ids, skip_special_tokens=True
-    )
-
     vocabulary = build_token_byte_vocabulary(
         pair.target.tokenizer, pair.target.model.config.vocab_size
     )
+    story = format_prompt(
+        pair.target.tokenizer, [{"role": "user", "content": "Write a story about a clock."}]
+    )
+    code = {"regex": "[A-Z]{3}-[0-9]{4} [a-z]{4,12}", "token_byte_vocabulary": vocabulary}
+    for constraint in ({}, code):
+        same = accepted = 0
+        outputs = set()
+        for seed in range(5):
+            sampling = dict(max_tokens=24, eos_token_ids=eos_token_id, temperature=0.8,
+                            top_p=0.9, seed=seed, **constraint)
+            oracle = generate_tokens(pair.target.model, story.token_ids, **sampling)
+            (sampled, sampled_text), (repeated, _) = (
+                _result_from_events(
+                    generate_speculative_events(
+                        pair.draft.model, pair.target.model, story.token_ids, gamma=4, **sampling
+                    ),
+                    pair.target.tokenizer,
+                )
+                for _ in range(2)
+            )
+            assert repeated.token_ids == sampled.token_ids
+            assert sampled.speculation.replay_stats["verification_replays"] == 0
+            if constraint:
+                assert sampled.finish_reason in ("stop", "eos")
+                assert re.fullmatch(code["regex"], sampled_text)
+            accepted += sampled.speculation.accepted_proposal_count
+            same += sampled.token_ids == oracle.token_ids
+            outputs.add(sampled_text)
+        # FP16 rounding of a batched forward changes about one sample in a thousand.
+        assert same >= 4
+        assert accepted > 0 and len(outputs) > 1
+
     regex_oracle = generate_tokens(
         pair.target.model,
         prompt.token_ids,

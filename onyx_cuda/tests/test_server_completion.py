@@ -200,7 +200,7 @@ def test_stop_length_and_multiple_choices_use_final_choice_metrics(monkeypatch):
         "ttft_ms": 20.0,
         "grammar_constrained": False,
         "speculative_iterations": 4,
-        "speculative": False,
+        "speculative": True,
         "total_ms": 500.0,
     }
     assert len(calls) == 2
@@ -291,23 +291,22 @@ def test_speculative_false_runs_the_target_alone_on_a_speculative_server(monkeyp
     gammas = ([call["arguments"]["gamma"] for call in stream_calls] if stream
               else [call["gamma"] for call in calls])
     assert gammas == [server_gamma, 0, server_gamma]
-    # Sampling runs the target alone even on a speculative server.
-    assert [metrics(response)["speculative"] for response in responses] == [True, False, False]
+    assert [metrics(response)["speculative"] for response in responses] == [True, False, True]
     assert metrics(responses[1])["total_ms"] == 1500.0
 
 
-def test_speculative_true_needs_server_speculation_and_greedy_decoding(monkeypatch):
-    calls = _fake_generation(monkeypatch, [])
-    body = {"messages": [{"role": "user", "content": "Hi"}], "speculative": True}
-    with TestClient(create_app(engine=_engine(FakeTokenizer({})), gamma=0)) as client:
+@pytest.mark.parametrize("temperature", [0, 0.7])
+def test_speculative_true_needs_server_speculation(monkeypatch, temperature):
+    calls = _fake_generation(monkeypatch, [_result([20], "length")])
+    body = {"messages": [{"role": "user", "content": "Hi"}], "speculative": True, "temperature": temperature}
+    with TestClient(create_app(engine=_engine(FakeTokenizer({(20,): "a"})), gamma=0)) as client:
         disabled = client.post("/v1/chat/completions", json=body)
-    with TestClient(create_app(engine=_engine(FakeTokenizer({})))) as client:
-        sampled = client.post("/v1/chat/completions", json={**body, "temperature": 0.7})
-
-    assert disabled.status_code == sampled.status_code == 422
+    assert disabled.status_code == 422
     assert "runs the target alone" in disabled.text
-    assert "temperature 0" in sampled.text
     assert calls == []
+    with TestClient(create_app(engine=_engine(FakeTokenizer({(20,): "a"})))) as client:
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+        assert [call["gamma"] for call in calls] == [client.app.state.speculative_gamma]
 
 
 @pytest.mark.parametrize("seed", [42, -(2**63), 2**64 - 1, None])
@@ -1314,17 +1313,17 @@ def test_real_uvicorn_api_phase_gate(monkeypatch, gpu_model_selection):
 
             content_received = threading.Event()
             sample_calls = []
-            sample_token = generation_module._sample_token
+            select = generation_module.TokenSampler.select
 
             def gated_sample(*args, **kwargs):
                 if len(sample_calls) == 1:
                     assert content_received.wait(10), "Sampled content was buffered"
                 sample_calls.append(1)
-                return sample_token(*args, **kwargs)
+                return select(*args, **kwargs)
 
             try:
                 with monkeypatch.context() as patch:
-                    patch.setattr(generation_module, "_sample_token", gated_sample)
+                    patch.setattr(generation_module.TokenSampler, "select", gated_sample)
                     with client.stream(
                         "POST",
                         "/v1/chat/completions",

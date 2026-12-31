@@ -83,6 +83,20 @@ within the string's `minLength` and `maxLength`. A `regex` that can never
 match, or a `pattern` that cannot match within its string's `minLength` and
 `maxLength`, is rejected before generation.
 
+## Sampling
+
+A positive `temperature` samples each token from the target, within the `top_p`
+nucleus. Speculation works here too: the draft proposes its most likely tokens,
+and a proposal is accepted where the target samples the same token, which leaves
+the distribution unchanged. If the samples reject too many proposals, which is
+common at temperatures of about 1.5 and above, the target finishes the request
+alone.
+
+A `seed` reproduces the output of a repeated request. With `"speculative": false`
+the same seed usually gives the same output as well, but FP16 rounding sometimes
+changes a sampled token between the two modes (about one in a thousand in
+benchmarks), and the text after it then differs.
+
 ## Streaming and metrics
 
 Set `stream: true` for SSE. For live output on Linux, pass `-N` to `curl`. In
@@ -103,8 +117,8 @@ and for speculative requests the acceptance rate and verification rounds.
 To compare both modes on one server, send `"speculative": false` to run the
 target alone for that request; omitting the field follows the server setting.
 `"speculative": true` returns HTTP 422 when the server runs the target alone
-(`ONYX_SPECULATIVE_GAMMA=0`) or the request samples with a positive temperature.
-The `/demo` page uses this to race both modes on a preset prompt.
+(`ONYX_SPECULATIVE_GAMMA=0`). The `/demo` page uses this to race both modes on a
+preset prompt.
 
 ## Errors
 
@@ -121,11 +135,11 @@ during a stream arrives as an `error` object followed by `[DONE]`.
 | Setting | Default |
 | --- | --- |
 | Target / draft | Pinned Qwen3-8B / Qwen2.5-0.5B-Instruct, FP16 |
-| Decoding | Speculation for greedy requests, the draft proposing up to 23 tokens a round while it stays confident; target-only sampling for positive temperature |
+| Decoding | Speculation for greedy and sampled requests, the draft proposing up to 23 tokens a round while it stays confident |
 | Draft decoding | CUDA graphs for FP16 Qwen2 and Qwen3 drafts, with fused Triton kernels on Linux; ordinary forward otherwise |
 | Thinking | Disabled |
 | Context / maximum output | 8192 tokens including prompt / 4096 output tokens |
-| Numerical recovery | Self-qualifying graph recovery on supported Qwen2/Qwen3 CUDA targets, scalar fallback elsewhere |
+| Numerical recovery | For greedy requests: self-qualifying graph recovery on supported Qwen2/Qwen3 CUDA targets, scalar fallback elsewhere |
 
 No model overrides are needed for the default setup.
 

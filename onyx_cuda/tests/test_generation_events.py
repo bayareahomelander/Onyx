@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import onyx_cuda.generation as generation
-from onyx_cuda.generation import AcceptedTokenEvent, GenerationFinishedEvent
+from onyx_cuda.generation import AcceptedTokenEvent, GenerationFinishedEvent, TokenSampler
 from onyx_cuda.speculative import decode_speculative_events, generate_speculative_events
 from onyx_cuda.vocabulary import TokenByteVocabulary
 
@@ -54,7 +54,7 @@ def test_sampled_text_arrives_before_next_forward_and_close_stops_work(monkeypat
             object(),
             [0],
             max_tokens=3,
-            gamma=4,
+            gamma=0,
             eos_token_ids=[],
             temperature=0.8,
             top_p=0.9,
@@ -93,10 +93,10 @@ def test_sampled_stop_tokens_are_never_emitted(monkeypatch):
 @pytest.mark.parametrize("temperature", [1e-40, 5e-324])
 def test_tiny_temperature_samples_the_top_logit(temperature, top_p):
     # Dividing raw logits by these overflowed (or divided zero by zero) into NaN
-    # probabilities; on CUDA that trips a device-side assert for the process.
+    # probabilities.
     logits = torch.tensor([[3.0, 1.0, -torch.inf, -2.0]], dtype=torch.float16)
-    generator = torch.Generator().manual_seed(0)
-    assert generation._sample_token(logits, temperature, top_p, generator).item() == 0
+    sampler = TokenSampler(temperature, top_p, 0, logits.device)
+    assert sampler.select(logits, 0).tolist() == [0]
 
 
 @pytest.mark.parametrize("budget,reason", [(1, "length"), (4, "stop")])
@@ -117,7 +117,7 @@ def test_sampled_json_budget_and_split_unicode(monkeypatch, budget, reason):
                 object(),
                 [0],
                 max_tokens=budget,
-                gamma=4,
+                gamma=0,
                 eos_token_ids=[],
                 temperature=0.8,
                 seed=42,

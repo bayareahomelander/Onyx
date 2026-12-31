@@ -11,6 +11,7 @@ from onyx_cuda.cache import CacheState
 from onyx_cuda.numerics import (
     GreedyCheckpoint,
     ambiguous_logits,
+    mask_rows,
     select_and_check_masked,
     select_and_check_unconstrained,
 )
@@ -21,6 +22,7 @@ from onyx_cuda.generation import (
     GenerationResult,
     GenerationTimings,
     SpeculationStats,
+    TokenSampler,
     _grammar_choices,
     _initialize_grammar_constraint,
     _matched_stop_length,
@@ -29,6 +31,7 @@ from onyx_cuda.generation import (
     _validate_json_result,
     _TextStop,
     generate_token_events,
+    select_tokens,
 )
 from onyx_cuda.masking import TokenMask, apply_grammar_mask, grammar_argmax
 from onyx_cuda.prefill import prefill
@@ -42,6 +45,10 @@ _CONFIDENCE_THRESHOLD: float | None = 0.35
 _MAX_CONFIDENCE_GAMMA: int = 23
 _ENABLE_PROMPT_LOOKUP: bool = True
 _PROMPT_LOOKUP_PRE_MIN_N: int = 5
+# Draft steps a sampled request can lose before the target finishes it alone. An
+# accepted token saves a target step, which costs about four draft steps or more.
+_SAMPLED_DRAFT_CREDIT: int = 24
+_ACCEPTED_TOKEN_CREDIT: int = 4
 
 
 def _forced_token_id(choices) -> int | None:
@@ -192,12 +199,17 @@ def _grammar_token(
     choices: list[int],
     logits: torch.Tensor,
     mask_times: list[float] | None = None,
+    sampler: TokenSampler | None = None,
+    position: int = 0,
 ):
     if mask_times is not None:
         if logits.device.type == "cuda":
             torch.cuda.synchronize(logits.device)
         started_at = time.perf_counter()
-    token_id = grammar_argmax(logits, choices)
+    if sampler is None:
+        token_id = grammar_argmax(logits, choices)
+    else:
+        token_id = sampler.select(apply_grammar_mask(logits, choices), position)
     if mask_times is not None:
         if logits.device.type == "cuda":
             torch.cuda.synchronize(logits.device)
@@ -487,11 +499,16 @@ def _verify_proposal(
     generated_token_ids: list[int] | None = None,
     eos_token_ids: Sequence[int] = (),
     grammar_choices: list[int] | None = None,
+    sampler: TokenSampler | None = None,
 ) -> tuple[VerificationResult, list[int]]:
     """Verify every proposal position in one target forward.
 
+    The target selects its own token at each position, greedily or with the
+    sampler, and a proposal is accepted only where it is the same token.
     Grammar states are returned for each verified token except a final EOS.
     """
+    # The output position of the first token selected here.
+    first_output = len(generated_token_ids or ())
     omit_terminal = (
         len(proposal.token_ids) >= 2
         and (
@@ -599,7 +616,7 @@ def _verify_proposal(
             if need_guard:
                 target_token_ids, ambiguous_flags = select_and_check_unconstrained(target_logits)
             else:
-                target_token_ids = target_logits.argmax(dim=-1)[0].tolist()
+                target_token_ids = select_tokens(target_logits[0], sampler, first_output).tolist()
                 ambiguous_flags = None
             accepted = 0
             for proposed, target in zip(proposal.token_ids, target_token_ids):
@@ -622,9 +639,13 @@ def _verify_proposal(
                     if target_logits.device.type == "cuda":
                         torch.cuda.synchronize(target_logits.device)
                     started_at = time.perf_counter()
-                target_token_ids, ambiguous_flags = select_and_check_masked(
-                    target_logits, active_masks[:active_count], check_ambiguity=need_guard
-                )
+                if sampler is None:
+                    target_token_ids, ambiguous_flags = select_and_check_masked(
+                        target_logits, active_masks[:active_count], check_ambiguity=need_guard
+                    )
+                else:
+                    masked = mask_rows(target_logits, active_masks[:active_count])
+                    target_token_ids = sampler.select(masked, first_output).tolist()
                 if mask_times is not None:
                     if target_logits.device.type == "cuda":
                         torch.cuda.synchronize(target_logits.device)
@@ -688,7 +709,8 @@ def _verify_proposal(
                     target = forced_target
                 else:
                     target = _grammar_token(
-                        choices, target_logits[:, position, :], mask_times
+                        choices, target_logits[:, position, :], mask_times,
+                        sampler, first_output + position,
                     ).item()
                 position_choices.append(choices)
                 verified_token_ids.append(target)
@@ -813,13 +835,17 @@ def generate_speculative_events(
 ) -> Iterator[AcceptedTokenEvent | GenerationFinishedEvent]:
     """Yield accepted tokens and one terminal result from one generation loop.
 
+    At a positive temperature the draft still proposes greedily, and the target
+    samples every token itself, so speculation does not change its distribution.
+    Drafting ends early if the samples reject too many of its proposals.
+
     grammar, when given, is regex or json_schema already compiled with
     ``_rust.CompiledGrammar``; it is installed rather than compiled again.
     """
     if isinstance(gamma, bool) or not isinstance(gamma, int) or gamma < 0:
         raise ValueError("gamma must be a nonnegative integer (0 disables speculation)")
     _validate_generation_options(max_tokens, temperature, top_p, seed)
-    if gamma == 0 or temperature > 0:
+    if gamma == 0:
         # The target-only loop validates the grammar request itself.
         yield from generate_token_events(
             target_model,
@@ -903,19 +929,25 @@ def generate_speculative_events(
                 finish_reason = "stop"
                 finished = True
 
+        sampler = TokenSampler(temperature, top_p, seed, device) if temperature > 0 else None
+        # Recovery repairs near ties between the two best greedy scores. A sampled
+        # token is a random draw, and rounding hardly moves its odds.
         checkpoint = GreedyCheckpoint(target_model, prompt_token_ids, constraint,
-                                      live_grammar_states,
-                                      eos_token_ids=eos_token_ids, measure=measure)
+                                      live_grammar_states, eos_token_ids=eos_token_ids,
+                                      measure=measure, disabled=sampler is not None)
         if not finished:
             if constraint is None:
-                first_token_id = target_prefill.token_id.item()
+                first_token_id = (
+                    target_prefill.token_id if sampler is None
+                    else sampler.select(target_prefill.logits, 0)
+                ).item()
             else:
                 forced_first = _forced_token_id(grammar_choices)
                 if forced_first is not None:
                     first_token_id = forced_first
                 else:
                     first_token_id = _grammar_token(
-                        grammar_choices, target_prefill.logits, mask_times
+                        grammar_choices, target_prefill.logits, mask_times, sampler
                     ).item()
                 grammar_choices = None
             generated.append(first_token_id)
@@ -960,6 +992,7 @@ def generate_speculative_events(
         use_confidence = False
         conf_threshold = None
         eff_max_gamma = gamma
+        draft_credit = _SAMPLED_DRAFT_CREDIT
         if not finished and len(generated) + 1 == max_tokens:
             # Only one token remains (max_tokens == 2): skip draft prefill and
             # speculation entirely and decode the final token directly on target.
@@ -982,14 +1015,14 @@ def generate_speculative_events(
                         torch.tensor([[generated[-1]]], device=device),
                     )[:, -1, :]
                 if constraint is None:
-                    final_token = final_logits.argmax(dim=-1).item()
+                    final_token = select_tokens(final_logits, sampler, len(generated)).item()
                 else:
                     forced_final = _forced_token_id(grammar_choices)
                     if forced_final is not None:
                         final_token = forced_final
                     else:
                         final_token = _grammar_token(
-                            grammar_choices, final_logits, mask_times
+                            grammar_choices, final_logits, mask_times, sampler, len(generated)
                         ).item()
                     grammar_choices = None
                 if measurement_device is not None:
@@ -1062,12 +1095,13 @@ def generate_speculative_events(
                 draft_started_at = time.perf_counter()
                 mask_seconds_before = sum(mask_times)
             states_before_draft = set(live_grammar_states)
+            draft_length = draft_cache.length
             proposal = propose_tokens(
                 draft_model,
                 draft_cache,
                 generated,
                 gamma,
-                max_tokens - len(generated) - 1,
+                max_tokens - len(generated) - 1 if draft_credit > 0 else 0,
                 eos_token_ids,
                 stop_sequences,
                 grammar_constraint=constraint,
@@ -1108,9 +1142,18 @@ def generate_speculative_events(
                 generated_token_ids=generated,
                 eos_token_ids=eos_token_ids,
                 grammar_choices=grammar_choices,
+                sampler=sampler,
             )
             grammar_choices = None
             accepted_proposal_count += verified.accepted_proposal_count
+            if sampler is not None:
+                draft_steps = proposal.draft_cache_length_after - draft_length
+                draft_credit = min(
+                    draft_credit
+                    + _ACCEPTED_TOKEN_CREDIT * verified.accepted_proposal_count
+                    - draft_steps,
+                    _SAMPLED_DRAFT_CREDIT,
+                )
             if measurement_device is not None:
                 _synchronize_device(measurement_device)
                 verify_seconds += max(

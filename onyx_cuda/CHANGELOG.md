@@ -22,6 +22,15 @@
   skeleton and fails fast before loading weights when estimated weights exceed
   free CUDA VRAM (after reclaiming unused PyTorch allocator cache), reporting
   required vs. free/total VRAM and model override settings.
+- Requests with a positive temperature now use speculative decoding, with or
+  without a regex or JSON Schema. The draft proposes its most likely tokens and
+  the target samples every token itself, so the output distribution is unchanged.
+  If the samples reject too many proposals, the target finishes the request alone.
+  On an RTX 2080 Ti with the default models, sampling at temperature 0.7 and `top_p`
+  0.8 ran 2.163x as fast as before. `"speculative": true` is accepted at any
+  temperature, and `onyx_metrics` reports sampled requests as speculative.
+- `python -m onyx_cuda.benchmark` accepts `--temperature` and `--top-p` to time
+  sampled requests.
 
 ### Fixes
 
@@ -45,6 +54,10 @@
   `Qwen2.5-1.5B-Instruct` + `Qwen2.5-0.5B-Instruct` on an RTX 4050. PyTorch collects
   garbage before every graph capture, and each collection walked every object in
   the process. Setup now freezes existing objects first.
+- A `seed` with `top_p` below 1 selects different tokens than before. Its random
+  noise now follows token IDs instead of probability ranks, which makes it less
+  likely that FP16 rounding changes a sample. With a `top_p` of 1, a seed gives the
+  same target-only output as before.
 - Compiling a request's regex or JSON Schema no longer stalls the server. It
   runs in a worker thread, and the native engine releases the Python GIL while
   it builds DFAs, scans the vocabulary, and validates, so other requests and
@@ -158,6 +171,16 @@
   benchmark reached **1.283x** exact `stage` (`1.030x` scalar, **1.855x**
   opt-in `off` with 47/48 parity; 48/48 exact parity, `15.6 s` replay setup,
   `4.22 GiB` peak allocated, `0` fallbacks, `0` leaks).
+- Sampled speculation and the faster graph setup were verified on December 30,
+  2026 on both machines, which passed all 93 Rust workspace tests and 1,401 non-GPU
+  Python tests. On Linux RTX 2080 Ti (22 GiB) with the default 8B pair, 34/35 GPU
+  tests (small-GPU VRAM guard skipped), `validate_model`, and a 33-check live-server
+  smoke test passed. The 48-case benchmark at temperature 0.7 and `top_p` 0.8
+  reached **2.163x** over target-only sampling with 45/48 outputs equal to it, and
+  greedy results were unchanged (1.967x exact `bmm`, 1.682x scalar, 48/48 outputs
+  matching December 15 token for token). On Windows 11 RTX 4050 (6 GiB) with the
+  `1.5B + 0.5B` pair, 33 GPU tests (`2` `gpu_8b` skipped) passed and the same sampled
+  benchmark reached **1.681x** with 44/48 outputs equal.
 
 ## 0.2.0 - 2026-12-07
 

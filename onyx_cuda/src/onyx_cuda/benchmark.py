@@ -6,6 +6,10 @@ and, where supported, graph recovery. On a target that supports graph
 recovery, graphs are prepared once and stay resident for all modes, but only
 graph modes use them; model loading and graph setup are excluded from timings.
 Draft graphs follow the service default (ONYX_DRAFT_BACKEND) for every mode.
+
+With --temperature every mode samples with the same seed for each case. Sampling
+never runs numerical recovery, so there are no graph modes, and the report counts
+the cases whose output still equals target-only.
 """
 
 import argparse
@@ -72,32 +76,35 @@ def summarize(cases):
     reductions = {mode: 1 - totals[f"{mode}_graph"] / totals[mode] for mode in modes if f"{mode}_graph" in totals}
     if reductions:
         summary["graph_latency_reduction_vs_scalar"] = reductions
-    off_modes = [m for m in modes if m.endswith("_off")]
-    if off_modes and cases and "runs" in cases[0]:
+    unrecovered = [m for m in modes if m != "gamma0"
+                   and any("matches_target" in r for r in cases[0].get("runs", {}).get(m, ()))]
+    if unrecovered:
         summary["no_recovery_parity"] = {
             m: {
                 "matched": sum(1 for c in cases if all(r.get("matches_target", True) for r in c["runs"][m])),
                 "total": len(cases),
                 "diverged": [c["name"] for c in cases if not all(r.get("matches_target", True) for r in c["runs"][m])],
             }
-            for m in off_modes
+            for m in unrecovered
         }
     return summary
 
 
 def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GAMMA,),
-        include_no_recovery=False):
+        include_no_recovery=False, temperature=0.0, top_p=1.0):
     if output.exists():
         raise ValueError("Choose a new output filename; benchmark evidence is not overwritten")
     if (not gammas or len(set(gammas)) != len(gammas)
             or any(isinstance(g, bool) or not isinstance(g, int) or g < 1 for g in gammas)):
         raise ValueError("gammas must be distinct positive integers")
+    if include_no_recovery and temperature > 0:
+        raise ValueError("Sampling never runs numerical recovery, so there is no recovery to turn off")
     corpus_bytes = json.dumps(CORPUS, sort_keys=True).encode()
     selected = [c for c in CORPUS if split == "all" or c["split"] == split]
     device = torch.device("cuda:0")
     pair = load_model_pair(selection=resolve_model_selection())
     target_model = pair.target.model
-    replay_configuration = prepare_replay_backend(target_model, "graph")
+    replay_configuration = prepare_replay_backend(target_model, "scalar" if temperature > 0 else "graph")
     graphs = getattr(target_model, "_onyx_replay_backend", None)
     draft_configuration = prepare_draft_backend(pair.draft.model, resolve_draft_backend())
     modes = select_modes(replay_configuration, gammas)
@@ -108,7 +115,8 @@ def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GA
     vocabulary = get_token_byte_vocabulary(pair.target.tokenizer, pair.target.model.config.vocab_size)
     report = {"corpus_sha256": hashlib.sha256(corpus_bytes).hexdigest(), "corpus_version": 1,
               "settings": {"repetitions": repetitions, "warmups": 1, "split": split,
-                           "measure": measure, "temperature": 0, "enable_thinking": False,
+                           "measure": measure, "temperature": temperature, "top_p": top_p,
+                           "enable_thinking": False,
                            "dtype": "float16",
                            "modes": {mode: ({"gamma": g, "graph_recovery": gr, "recovery": "off"}
                                             if off else {"gamma": g, "graph_recovery": gr})
@@ -132,7 +140,8 @@ def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GA
             prompt = format_prompt(pair.target.tokenizer, case["messages"], enable_thinking=False)
             args = dict(draft_model=pair.draft.model, target_model=pair.target.model,
                         prompt_token_ids=prompt.token_ids, max_tokens=case["max_tokens"],
-                        eos_token_ids=pair.target.tokenizer.eos_token_id)
+                        eos_token_ids=pair.target.tokenizer.eos_token_id,
+                        temperature=temperature, top_p=top_p, seed=index)
             if case["regex"] or case["json_schema"]:
                 args.update(regex=case["regex"], json_schema=json.dumps(case["json_schema"]) if case["json_schema"] else None,
                             token_byte_vocabulary=vocabulary)
@@ -173,15 +182,17 @@ def run(output, *, repetitions=3, split="all", measure=False, gammas=(DEFAULT_GA
                 if expected is None:
                     expected = signature
                 matches_target = signature == expected
-                if not off and not matches_target:
+                # Without recovery, rounding may change a token.
+                unrecovered = off or temperature > 0
+                if not unrecovered and not matches_target:
                     raise RuntimeError(f"Greedy output mismatch: {case['name']} / {mode}; expected={expected}; actual={signature}")
-                if result.finish_reason not in ("eos", "stop"):
+                if temperature == 0 and result.finish_reason not in ("eos", "stop"):
                     raise RuntimeError(f"Incomplete output: {case['name']} / {mode}")
                 item = {"seconds": seconds, "ttft_seconds": first, "token_ids": ids,
                         "finish_reason": result.finish_reason,
                         "speculation": speculation._asdict() if speculation is not None else None,
                         "peak_allocated_bytes": torch.cuda.max_memory_allocated(device)}
-                if off:
+                if unrecovered:
                     item["matches_target"] = matches_target
                 return item
 
@@ -231,13 +242,20 @@ def main():
                         help="Speculative gammas to compare with target-only (default: %(default)s)")
     parser.add_argument("--include-no-recovery", action="store_true",
                         help="Also time ONYX_REPLAY_BACKEND=off (skips 1-ULP tie recovery) and report parity")
+    parser.add_argument("--temperature", type=float, default=0.0, help="Sample at this temperature (default: greedy)")
+    parser.add_argument("--top-p", type=float, default=1.0, help="Nucleus for --temperature (default: %(default)s)")
     args = parser.parse_args()
     if args.repetitions < 1:
         parser.error("repetitions must be positive")
     if min(args.gamma) < 1 or len(set(args.gamma)) != len(args.gamma):
         parser.error("gammas must be distinct positive integers")
+    if not 0 <= args.temperature < float("inf") or not 0 < args.top_p <= 1:
+        parser.error("temperature must be finite and nonnegative, and top-p in (0, 1]")
+    if args.include_no_recovery and args.temperature > 0:
+        parser.error("sampling never runs numerical recovery, so --include-no-recovery needs temperature 0")
     run(args.output, repetitions=args.repetitions, split=args.split, measure=args.measure,
-        gammas=tuple(args.gamma), include_no_recovery=args.include_no_recovery)
+        gammas=tuple(args.gamma), include_no_recovery=args.include_no_recovery,
+        temperature=args.temperature, top_p=args.top_p)
 
 
 if __name__ == "__main__":

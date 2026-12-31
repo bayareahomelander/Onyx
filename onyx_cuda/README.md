@@ -45,9 +45,10 @@ alone token for token, including the finish reason:
 
 Constrained baselines enforce the same regex or schema, so these figures measure
 the gain from speculation alone. Five cases remain slower than target-only, all
-replies of one to three tokens, by at most 20 ms.
-[Performance details](docs/performance.md) cover the method, scalar-recovery
-results, history, and validation.
+replies of one to three tokens, by at most 20 ms. Sampled at temperature 0.7 with
+`top_p` 0.8, the same cases ran 2.16x faster than sampling from Qwen3-8B alone.
+[Performance details](docs/performance.md) cover the method, scalar-recovery and
+sampling results, history, and validation.
 
 ## How it works
 
@@ -62,15 +63,16 @@ results, history, and validation.
   cropped back to the accepted tokens.
 - **The target decides every token.** Greedy output therefore matches the target
   running alone, token for token and including the finish reason, and real-model
-  tests check it. Requests with a positive temperature sample from the target
-  alone.
+  tests check it. At a positive temperature the target samples every token
+  itself, and a proposal is accepted only where it is the sampled token, so
+  speculation does not change the distribution.
 - **FP16 near-ties are repaired.** Scoring several positions in one batch can round
-  differently from one-token decoding. When the two best eligible scores at a
-  position are within FP16 rounding of each other, Onyx recomputes them with
-  one-token steps from a clean checkpoint cache. CUDA graphs replay the emitted
-  history, constrained or not, in blocks of up to 16 tokens once startup checks
-  show they match one-token steps bitwise on the GPU, as they do on the tested
-  RTX 2080 Ti and RTX 4050.
+  differently from one-token decoding. In a greedy request, when the two best
+  eligible scores at a position are within FP16 rounding of each other, Onyx
+  recomputes them with one-token steps from a clean checkpoint cache. CUDA graphs
+  replay the emitted history, constrained or not, in blocks of up to 16 tokens
+  once startup checks show they match one-token steps bitwise on the GPU, as they
+  do on the tested RTX 2080 Ti and RTX 4050.
 - **The draft runs as CUDA graphs.** The draft's decoder step is reimplemented over
   its own weights with a static KV cache and captured as CUDA graphs, with fused
   Triton kernels inside them on Linux. On the RTX 2080 Ti this cuts draft time

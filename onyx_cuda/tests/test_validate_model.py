@@ -78,6 +78,33 @@ def test_generation_gate_detects_wrong_tokens_even_when_text_matches(monkeypatch
         validation.generation_check(pair, {"messages": [{"role": "user", "content": "hi"}]}, 2)
 
 
+@pytest.mark.parametrize("temperature, oracle_gamma", [(None, 0), (0.7, 2)])
+def test_sampled_requests_are_compared_with_themselves(monkeypatch, temperature, oracle_gamma):
+    import onyx_cuda.server as server
+    import onyx_cuda.speculative as speculative
+    from onyx_cuda.generation import GenerationFinishedEvent, GenerationResult
+
+    gammas = []
+
+    def generate(**arguments):
+        gammas.append(arguments["gamma"])
+        return GenerationResult([1], None, "stop", SimpleNamespace(proposed_token_count=1, accepted_proposal_count=1))
+
+    monkeypatch.setattr(server, "prepare_generation",
+                        lambda request, pair, gamma: {"gamma": gamma, "prompt_token_ids": [1]})
+    monkeypatch.setattr(speculative, "generate_speculative", generate)
+    monkeypatch.setattr(speculative, "generate_speculative_events", lambda **k: generate(**k))
+    monkeypatch.setattr(speculative, "decode_speculative_events", lambda result, _: iter([
+        speculative.TextDeltaEvent("same"), GenerationFinishedEvent(result)]))
+    pair = SimpleNamespace(target=SimpleNamespace(tokenizer=SimpleNamespace(decode=lambda *a, **k: "same")))
+    payload = {"messages": [{"role": "user", "content": "hi"}]}
+    if temperature:
+        payload["temperature"] = temperature
+    assert validation.generation_check(pair, payload, 2)["token_count"] == 1
+    # Rounding may change a seeded sample between modes, but never within one.
+    assert gammas == [oracle_gamma, 2]
+
+
 def test_check_preserves_nested_stage_failure():
     report = {"checks": []}
     def fail():

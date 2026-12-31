@@ -141,9 +141,9 @@ def test_text_stop_finalizes_without_another_forward(runtime, monkeypatch, mode,
             assert result.timings.decode_tokens_per_second > 0
         assert not runtime.backend.active
         assert not torch.is_inference_mode_enabled()
-    if mode == "fixed" and len(pieces) > 1:
+    if mode != "target" and len(pieces) > 1:
         assert runtime.releases == [True, True]
-    elif mode == "fixed":
+    elif mode != "target":
         # A stop in the first token ends generation before the draft prefill.
         assert runtime.releases == []
         assert {role for role, _ in runtime.forwards} == {"target"}
@@ -187,7 +187,7 @@ def test_finished_cache_excludes_the_last_returned_token(runtime, monkeypatch, m
     else:
         for module in (generation, speculative):
             monkeypatch.setattr(module, "grammar_argmax", lambda logits, valid, **_: logits.argmax(dim=-1))
-        monkeypatch.setattr(generation, "apply_grammar_mask", lambda logits, valid: logits)
+            monkeypatch.setattr(module, "apply_grammar_mask", lambda logits, valid: logits)
         args.update(regex="xxx", token_byte_vocabulary=TokenByteVocabulary([b"x"] * 32, 0, 32))
     result = speculative.generate_speculative(**args)
     expected = [1] if finish == "stop_sequence" else [1, 2, 3]
@@ -210,7 +210,7 @@ def test_text_stop_releases_native_grammar_states(runtime, monkeypatch, mode):
     for module in (generation, speculative):
         monkeypatch.setattr(module, "_initialize_grammar_constraint", initialize)
         monkeypatch.setattr(module, "grammar_argmax", lambda logits, valid, **_: logits.argmax(dim=-1))
-    monkeypatch.setattr(generation, "apply_grammar_mask", lambda logits, valid: logits)
+        monkeypatch.setattr(module, "apply_grammar_mask", lambda logits, valid: logits)
     # Direct decoder use also needs cleanup; HTTP rejects custom stops with grammar.
     events = list(speculative.decode_speculative_events(
         speculative.generate_speculative_events(**arguments(
@@ -344,7 +344,7 @@ def test_closing_decoder_around_text_stop_releases_producer(runtime, mode, stop_
     assert runtime.forwards == forwards
     assert not runtime.backend.active
     # A stop in the first token finishes before the draft cache is acquired.
-    assert runtime.releases == ([True] if mode == "fixed" and not stop_in_first_token else [])
+    assert runtime.releases == ([True] if mode != "target" and not stop_in_first_token else [])
 
 
 def test_text_stop_does_not_hide_cleanup_failure():

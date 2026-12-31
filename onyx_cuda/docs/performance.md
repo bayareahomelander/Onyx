@@ -2,7 +2,8 @@
 
 The [README](../README.md#measured-performance) summarizes the December 15
 results below. This page gives them in full, compares them with the September 28
-results the README showed before, and covers the method and validation.
+results the README showed before, and covers sampled requests, startup, the method,
+and validation.
 
 Both comparisons ran on a Linux RTX 2080 Ti reporting 22 GiB, with the default
 `Qwen/Qwen3-8B` target and `Qwen/Qwen2.5-0.5B-Instruct` draft, over the same 48
@@ -68,6 +69,44 @@ does not fit, a fresh install passed the 1,373 non-GPU tests, 30 GPU tests with
 the `Qwen/Qwen2.5-1.5B-Instruct` + `Qwen/Qwen2.5-0.5B-Instruct` pair (the two
 8B-only tests skipped), and the same smoke test.
 
+## December 30: sampled requests and startup
+
+Requests with a positive temperature now speculate too: the draft proposes as
+before, and the target samples every token. On the same RTX 2080 Ti and models, the
+48 cases sampled at temperature 0.7 and `top_p` 0.8, with one seed per case, ran
+**2.163x** as fast as sampling from the target alone (43.66 s vs. 94.46 s):
+
+| Category | Cases | Speedup over target-only sampling |
+| --- | ---: | ---: |
+| Code | 6 | 4.731x |
+| JSON | 4 | 3.850x |
+| Regex | 4 | 3.495x |
+| Changing | 3 | 2.293x |
+| Extraction | 6 | 1.883x |
+| Prose | 8 | 1.745x |
+| Text | 9 | 1.590x |
+| Short | 8 | 1.142x |
+
+This is more than the greedy aggregate because sampling never runs numerical
+recovery. The cost is that a seed does not always give the target-only output: 45
+of the 48 were equal, and FP16 rounding changed a sampled token in the other three.
+All three measured runs of a mode gave the same tokens. The target accepted 5,130
+of 8,628 proposed tokens (59.5%). Five cases were slower than target-only, by at
+most 28 ms; four of them were replies of two or three tokens.
+
+Greedy results did not change. With one measured run per mode, graph recovery gave
+1.967x and scalar recovery 1.682x, and all 48 outputs matched December 15 token for
+token.
+
+Graph setup is much shorter, because the garbage collection PyTorch runs before
+each graph capture no longer walks every object in the process. Preparing graph
+recovery took 1.9 s instead of 21.2 s and draft graphs 0.7 s instead of 5.3 s, so
+the server was ready in 18 s instead of 42 s.
+
+The same build passed all 93 Rust workspace tests, 1,401 non-GPU tests, 34 GPU tests
+(the small-GPU VRAM guard test skipped), `validate_model`, and all 33 checks of a
+live-server smoke test.
+
 ## September 28 comparison
 
 Before the December optimizations, the draft proposed a fixed three tokens a
@@ -119,3 +158,8 @@ which recovery strategy was selected, and why a graph backend was unavailable.
 Each speculative run also records its proposal, acceptance, and recovery
 counts, and a graph mode fails if any of its recoveries fell back to scalar
 steps.
+
+To time sampled requests, add `--temperature 0.7 --top-p 0.8`. Each case then uses
+one seed in every mode. Sampling never runs numerical recovery, so there is no
+graph-recovery mode, and the report counts the outputs that still equal
+target-only instead of requiring all of them to.

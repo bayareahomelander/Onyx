@@ -56,10 +56,13 @@ def benchmark(monkeypatch):
     model = SimpleNamespace(config=SimpleNamespace(vocab_size=8))
     tokenizer = SimpleNamespace(eos_token_id=7)
     graphs = SimpleNamespace(closed=False)
-    state = SimpleNamespace(graph=True, calls=[], closes=0, close_during_run=False, fallback_during_run=False)
+    state = SimpleNamespace(graph=True, calls=[], closes=0, close_during_run=False, fallback_during_run=False,
+                            replay_mode="graph")
 
     def prepare(target, mode):
-        assert target is model and mode == "graph"
+        assert target is model and mode == state.replay_mode
+        if mode == "scalar":
+            return {"requested": "scalar", "active": "scalar", "setup_seconds": 0.0}
         if not state.graph:
             return {"requested": "graph", "active": "scalar", "reason": "unsupported", "setup_seconds": 0.0}
         target._onyx_replay_backend = graphs
@@ -176,3 +179,32 @@ def test_include_no_recovery_times_off_mode_and_reports_parity(benchmark, tmp_pa
     assert len(report["summary"]["no_recovery_parity"][off_mode]["diverged"]) == 1
     assert any(off and not has_graph for _, off, has_graph in seen)
     assert not hasattr(benchmark.model, "_onyx_replay_disabled")
+
+
+def test_sampled_run_seeds_each_case_and_reports_parity_without_recovery(benchmark, tmp_path, monkeypatch):
+    import onyx_cuda.benchmark as module
+    from onyx_cuda.generation import (AcceptedTokenEvent, GenerationFinishedEvent, GenerationResult,
+                                      SpeculationStats)
+
+    seen = set()
+
+    def generate(*, gamma, temperature, top_p, seed, **kwargs):
+        seen.add((gamma, temperature, top_p, seed))
+        token = 2 if gamma and kwargs.get("regex") else 1  # Rounding changed one sample.
+        speculation = SpeculationStats(2, 1, 1, {"graph_replay_fallbacks": 0}) if gamma else None
+        yield AcceptedTokenEvent(token)
+        yield GenerationFinishedEvent(GenerationResult([token], None, "length", speculation=speculation))
+
+    monkeypatch.setattr(module, "generate_speculative_events", generate)
+    benchmark.replay_mode = "scalar"  # Sampling never uses recovery graphs.
+    report = benchmark.run(tmp_path / "sampled.json", repetitions=1, temperature=0.7, top_p=0.8)
+    mode = f"gamma{DEFAULT_GAMMA}"
+    assert seen == {(gamma, 0.7, 0.8, seed) for gamma in (0, DEFAULT_GAMMA) for seed in (0, 1)}
+    assert list(report["settings"]["modes"]) == ["gamma0", mode]
+    assert (report["settings"]["temperature"], report["settings"]["top_p"]) == (0.7, 0.8)
+    assert report["complete"]
+    parity = report["summary"]["no_recovery_parity"]
+    assert list(parity) == [mode]
+    assert (parity[mode]["matched"], parity[mode]["total"], len(parity[mode]["diverged"])) == (1, 2, 1)
+    with pytest.raises(ValueError, match="numerical recovery"):
+        benchmark.run(tmp_path / "off.json", temperature=0.7, include_no_recovery=True)

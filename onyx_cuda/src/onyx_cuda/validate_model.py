@@ -62,7 +62,10 @@ def generation_check(pair, payload, gamma):
     from onyx_cuda.server import ChatCompletionRequest, prepare_generation
     from onyx_cuda.speculative import generate_speculative, generate_speculative_events, decode_speculative_events
 
-    arguments = prepare_generation(ChatCompletionRequest(**payload), pair, gamma=0)
+    # Rounding can change a seeded sample between target-only and speculative
+    # generation, so a sampled request has to reproduce itself instead.
+    oracle_gamma = gamma if payload.get("temperature") else 0
+    arguments = prepare_generation(ChatCompletionRequest(**payload), pair, gamma=oracle_gamma)
     arguments["measure"] = True
     baseline = generate_speculative(**arguments)
     expected_ids, expected_reason = baseline.token_ids, baseline.finish_reason
@@ -76,7 +79,7 @@ def generation_check(pair, payload, gamma):
             timings = event.result.timings
         else:
             parts.append(event.text)
-    require(terminal == (expected_ids, expected_reason), "Selected generation differs from target token oracle")
+    require(terminal == (expected_ids, expected_reason), "Selected generation differs from the token oracle")
     text = pair.target.tokenizer.decode(expected_ids, skip_special_tokens=True)
     require("".join(parts) == text, "Incremental decoding differs from collected output")
     validate_output(payload, text, expected_reason)

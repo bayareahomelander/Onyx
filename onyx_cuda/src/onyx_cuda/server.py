@@ -160,8 +160,6 @@ class ChatCompletionRequest(BaseModel):
             )
         if "compact_json" in self.model_fields_set and self.compact_json and self.stream:
             raise ValueError("compact_json=true is unsupported with streaming")
-        if self.speculative and self.temperature > 0:
-            raise ValueError("speculative=true requires temperature 0; sampling runs the target alone")
         return self
 
 
@@ -365,8 +363,7 @@ def _request_gamma(request: ChatCompletionRequest, server_gamma: int) -> int:
 
 def _build_metrics(timings, request: ChatCompletionRequest, gamma: int) -> OnyxMetrics:
     grammar_constrained = request.regex is not None or request.effective_json_schema is not None
-    # Positive temperature samples from the target alone whatever the gamma.
-    speculative = gamma > 0 and request.temperature == 0
+    speculative = gamma > 0
     if timings is None:
         return OnyxMetrics(grammar_constrained=grammar_constrained, speculative=speculative)
     return OnyxMetrics(
