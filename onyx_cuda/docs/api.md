@@ -67,6 +67,12 @@ JSON Schema support is a checked subset: `type` (a name or a list of names),
 - **`$schema`** may appear at the top of the schema and must name JSON Schema
   draft 2020-12, 2019-09, or draft-07.
 
+Blank space before and inside a generated document is limited, except within
+strings: at most two spaces, tabs, or line breaks in a row, plus four for each
+object or list they are in. That leaves room for a line break and up to four
+spaces of indentation per level. JSON itself sets no limit, and a model could
+otherwise repeat blank space until `max_tokens`.
+
 Generated objects contain only declared properties, however
 `additionalProperties` is set. A schema `pattern` matches anywhere in the
 string, as JSON Schema specifies, while a `regex` constraint must match the
