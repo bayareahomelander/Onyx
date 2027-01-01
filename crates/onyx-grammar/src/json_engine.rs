@@ -2432,6 +2432,38 @@ mod tests {
     }
 
     #[test]
+    fn test_format_offers_only_characters_that_can_finish() {
+        let offered = |schema: &str, prefix: &str| -> String {
+            let engine = feed_bytes(schema, prefix).unwrap_or_else(|at| panic!("{prefix} at {at}"));
+            let printable = |&token: &usize| (0x20..0x7f).contains(&token) && token != b'\\' as usize;
+            engine.get_valid_tokens().into_iter().filter(printable).map(|token| token as u8 as char).collect()
+        };
+        let date = r#"{"type":["string","null"],"format":"date"}"#;
+        let recent = r#"{"type":"string","format":"date","pattern":"^20[12]"}"#;
+        let short = r#"{"type":"string","format":"ipv4","maxLength":9}"#;
+        let long = r#"{"type":"string","format":"duration","minLength":4}"#;
+        for (schema, prefix, expected) in [
+            (date, "", " \"n"),
+            (date, "\"000", "123456789"),
+            (date, "\"2023-02-2", "012345678"),
+            (date, "\"2024-02-2", "0123456789"),
+            (date, "\"2100-02-2", "012345678"),
+            (date, "\"2024-02-29", "\""),
+            (recent, "\"", "2"),
+            (recent, "\"20", "12"),
+            // Each octet still to come takes a digit and a dot.
+            (short, "\"25", ".012345"),
+            (short, "\"25.25", "."),
+            (short, "\"25.25.", "0123456789"),
+            // One day or week is too short, and only the day can go on.
+            (long, "\"P1", "0123456789DMY"),
+            (long, "\"P1D", "T"),
+        ] {
+            assert_eq!(offered(schema, prefix), expected, "{schema} {prefix}");
+        }
+    }
+
+    #[test]
     fn test_pattern_shorthand_classes_are_ascii() {
         let schema =
             |pattern: &str| serde_json::json!({"type": "string", "pattern": pattern}).to_string();

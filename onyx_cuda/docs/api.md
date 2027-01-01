@@ -35,11 +35,11 @@ JSON Schema constraints; these combinations return HTTP 422.
 
 JSON Schema support is a checked subset: `type` (a name or a list of names),
 `properties`, `required`, boolean `additionalProperties`, `items`, `enum`,
-`const`, `anyOf`, `oneOf`, `$ref`, `pattern`, `minLength`/`maxLength`,
+`const`, `anyOf`, `oneOf`, `$ref`, `pattern`, `format`, `minLength`/`maxLength`,
 `minItems`/`maxItems`, `minimum`/`maximum`, and
 `exclusiveMinimum`/`exclusiveMaximum`, plus the annotations `title`,
 `description`, `default`, `examples`, and `$comment`. Other keywords, such as
-`allOf`, `format`, or `multipleOf`, are rejected rather than ignored.
+`allOf` or `multipleOf`, are rejected rather than ignored.
 
 - **`$ref`** must name a definition at the top of the schema, as
   `#/$defs/<name>` or `#/definitions/<name>`. A definition that contains itself
@@ -53,12 +53,34 @@ JSON Schema support is a checked subset: `type` (a name or a list of names),
 - **`oneOf`** works like `anyOf`, but no value may match two branches, so a schema
   is rejected unless Onyx can tell that its branches exclude each other. Objects
   do if a property that either one requires has fixed values that differ, such as
-  `"kind": "cat"` and `"kind": "dog"`. A `oneOf` has at most 1,000 branches.
+  `"kind": "cat"` and `"kind": "dog"`. Strings do if their formats differ, except
+  that a `hostname` can also be a `date`, `duration`, `ipv4`, or `uuid`. A `oneOf`
+  has at most 1,000 branches.
 - **`discriminator`** may stand beside `oneOf` or `anyOf`, as in schemas made by
   Pydantic. Every branch must be an object that declares the property it names,
   and output always includes that property. Its `mapping` is not used.
 - **`$ref`, `anyOf`, and `oneOf`** can stand beside annotations, but not beside
   other keywords or each other.
+- **`format`** can be `date`, `time`, `date-time`, `duration`, `email`,
+  `hostname`, `ipv4`, `ipv6`, or `uuid`. Any other, such as `uri`, is rejected.
+  Generated values follow the JSON Schema definition of the format, except that
+  they leave out what Pydantic 2 types such as `datetime` and `EmailStr` do not
+  parse:
+  - `time` and `date-time` always end in `Z` or an offset such as `+02:00`, which
+    the standard requires and Pydantic's `NaiveDatetime` refuses. Seconds have at
+    most nine decimal places and are never leap seconds. Years start at 0001.
+  - `duration` has whole numbers and skips no unit between two others:
+    `PT1H0M5S`, not `PT1H5S`. Numbers have up to six digits, or eight for
+    seconds.
+  - `email` is a plain address, without a quoted name or an IP address. Its domain
+    has a dot, ends in a letter, and is not under `.arpa`, `.invalid`, `.local`,
+    `.localhost`, `.onion`, or `.test`.
+  - `hostname`, and the domain of an `email`, has no internationalized parts
+    (`xn--...`), which Onyx cannot check.
+
+  Values that a schema lists in `enum` or `const` only have to follow the
+  standard. A `format` can stand beside `pattern`, `minLength`, and `maxLength`;
+  a schema is rejected if they leave nothing to generate.
 - **Number ranges** work with `integer`, including `["integer", "null"]`, but
   not with `number`. Bounds must be 64-bit whole numbers. Each digit must leave
   some number in range reachable, so with a `minimum` of 18 and no `maximum`, a
@@ -129,12 +151,12 @@ preset prompt.
 ## Errors
 
 Unknown fields, unsupported option combinations, and token budgets beyond the
-limits return HTTP 422. A regex that
-does not compile or can never match, an unsupported JSON Schema or one whose
-`pattern` cannot match within its `minLength` and `maxLength`, or an unknown `model` returns
-HTTP 400. Requests beyond the active-request limit receive HTTP 429. Request
-errors use FastAPI's `detail` body rather than OpenAI's `error` object; an error
-during a stream arrives as an `error` object followed by `[DONE]`.
+limits return HTTP 422. A regex that does not compile or can never match, an
+unsupported JSON Schema or one whose `pattern` or `format` cannot match within its
+`minLength` and `maxLength`, or an unknown `model` returns HTTP 400. Requests
+beyond the active-request limit receive HTTP 429. Request errors use FastAPI's
+`detail` body rather than OpenAI's `error` object; an error during a stream arrives
+as an `error` object followed by `[DONE]`.
 
 ## Defaults
 

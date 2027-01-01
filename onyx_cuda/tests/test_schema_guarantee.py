@@ -3,10 +3,15 @@
 import itertools
 import json
 import random
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from ipaddress import IPv4Address, IPv6Address
+from uuid import UUID
 
+import idna
 import pytest
 from jsonschema import Draft202012Validator
+from pydantic import EmailStr, TypeAdapter
 
 from onyx_cuda import _rust
 
@@ -411,7 +416,17 @@ def test_schema_validity_across_token_boundaries(schema, document, expected, chu
         {"$schema": "https://example.invalid/schema", "type": "null"},
         {"$schema": 1, "type": "null"},
         {"type": "array", "items": {"$schema": "https://json-schema.org/draft/2020-12/schema"}},
-        {"type": "string", "format": "email"},
+        {"type": "string", "format": "uri"},
+        {"type": "string", "format": "regex"},
+        {"type": "string", "format": "DATE"},
+        {"type": "string", "format": 1},
+        {"type": "integer", "format": "int64"},
+        {"type": "integer", "format": "date"},
+        {"format": "date"},
+        {"type": "string", "format": "date", "maxLength": 9},
+        {"type": "string", "format": "uuid", "minLength": 37},
+        {"type": "string", "format": "time", "pattern": r"^\d\d:\d\d:\d\d$"},
+        {"type": "string", "format": "date", "const": "2023-02-29"},
         {"anyOf": []},
         {"anyOf": {"type": "string"}},
         {"anyOf": [{"type": "string"}, True]},
@@ -810,6 +825,187 @@ def test_pydantic_model_schemas_are_accepted():
         assert not accepts(schema, wrong, 1)
 
 
+# Each format, a parser for its values, and values that can and cannot be generated.
+FORMATS = {
+    "date": (date, ["0001-01-01", "2024-02-29", "2000-02-29", "9999-12-31"],
+             ["0000-01-01", "2023-02-29", "1900-02-29", "2024-04-31", "2024-13-01", "2024-1-1", "20240101",
+              "2024-01-01T00:00:00Z", "2024-01-0१", ""]),
+    "time": (time, ["00:00:00Z", "23:59:59.123456789Z", "08:30:06.5+05:30", "12:00:00-23:59"],
+             ["12:00:00", "12:00Z", "24:00:00Z", "23:59:60Z", "12:00:00z", "12:00:00+24:00", "12:00:00.Z",
+              "12:00:00.1234567891Z"]),
+    "date-time": (datetime, ["2024-02-29T23:59:59Z", "0001-01-01T00:00:00+23:59", "9999-12-31T23:59:59.999999999-23:59"],
+                  ["2024-02-29T23:59:59", "2024-02-29 23:59:59Z", "2023-02-29T00:00:00Z", "0000-01-01T00:00:00Z",
+                   "2016-12-31T23:59:60Z", "2024-02-29t00:00:00Z", "2024-02-29"]),
+    "duration": (timedelta, ["P1Y2M3DT4H5M6S", "PT0S", "P2W", "PT36H", "P999999Y999999M999999DT999999H999999M99999999S"],
+                 ["P", "PT", "P1DT", "P1Y2D", "PT1H2S", "P1W2D", "PT0.5S", "-P1D", "P1234567D", "PT123456789S"]),
+    "email": (EmailStr, ["a@b.co", "o'brien+news/2@mail.example.co.uk", "x" * 64 + "@test.example.com", "a.local@a--b.org"],
+              ["a", "@b.co", "a@", "a@b", "a@b.1", ".a@b.co", "a..b@b.co", "a b@b.co", "a@-b.co", "a@b_c.co", "é@b.co",
+               '"a b"@b.co', "a@[127.0.0.1]", "a@corp.local", "a@localhost", "a@app.TEST", "a@xn--x.co", "a@ab--cd.co",
+               "x" * 65 + "@b.co", "a@" + "b" * 64 + ".co"]),
+    "hostname": (idna.encode, ["localhost", "db-01.example.com", "10.0.0.1", "a--b", ".".join(["x" * 63] * 3 + ["y" * 61])],
+                 ["", "a.", ".a", "a..b", "-a", "a-", "a_b", "xn--x", "a.ab--c", "x" * 64, "é.com",
+                  ".".join(["x" * 63] * 3 + ["y" * 62])]),
+    "ipv4": (IPv4Address, ["0.0.0.0", "192.168.10.1", "255.255.255.255"],
+             ["1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4", "1.2.3.4/8", ""]),
+    "ipv6": (IPv6Address, ["::", "::1", "2001:DB8::ff00:42:8329", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::ffff:10.0.0.1"],
+             [":", "1::2::3", "1:2:3:4:5:6:7", "1:2:3:4::5:6:7:8", "12345::", "fe80::1%eth0", "::1.2.3.256", "1.2.3.4"]),
+    "uuid": (UUID, ["2eb8aa08-aa98-11ea-b4aa-73b441d16380", "2EB8AA08-AA98-11EA-B4AA-73B441D16380"],
+             ["2eb8aa08aa9811eab4aa73b441d16380", "2eb8aa08-aa98-11ea-b4aa-73b441d1638g", "{2eb8aa08-aa98-11ea-b4aa-73b441d16380}"]),
+}
+
+
+def parser(name):
+    kind = FORMATS[name][0]
+    return kind if kind is idna.encode else TypeAdapter(kind).validate_python
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1, 3])
+@pytest.mark.parametrize("name", FORMATS)
+def test_formats_are_enforced(name, chunk_size):
+    _, good, bad = FORMATS[name]
+    schema = {"type": ["string", "null"], "format": name}
+    checker = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+    for text in good:
+        assert accepts(schema, json.dumps(text), chunk_size), text
+        checker.validate(text)
+        parser(name)(text)
+    for text in bad:
+        assert not accepts(schema, json.dumps(text, ensure_ascii=False), chunk_size), text
+    assert accepts(schema, "null", chunk_size)
+    assert not accepts(schema, "0", chunk_size)
+
+
+# Steers random choices towards the edges of the formats.
+EDGES = ["0000", "0001", "9999", "02-29", "-02-", "-31", "24", ":60", "23:59:59", ".999999999", "+23:59", "z", "Z", "t", "T",
+         "P", "PT", "999999", "99999999", "@", ".", "-", "--", "xn--", "local", "localhost", "test", "ARPA", "onion", "invalid",
+         "a" * 20, "b" * 60, '"', "[", "::", ":", "ffff", "1.2.3.4", "255", "256", "FFFFFFFF", r"\u0031", r"\u002e"]
+
+
+def random_documents(schema, count, seed):
+    """Documents written by random choices, each of which must leave a way to finish."""
+    vocabulary = [token.encode() for token in dict.fromkeys([chr(code) for code in range(0x21, 0x7f)] + EDGES)]
+    quote = vocabulary.index(b'"')
+    constraint = _rust.GrammarConstraint(vocabulary)
+    constraint.compile_json_schema(json.dumps(schema))
+    rng = random.Random(seed)
+    for _ in range(count):
+        state, output = constraint.init_state(), b""
+        edges, close = rng.random(), rng.random() ** 2
+        while not constraint.is_match_state(state):
+            valid = constraint.get_valid_token_ids(state)
+            assert valid, output
+            longer = [token for token in valid if len(vocabulary[token]) > 1]
+            if output and quote in valid and rng.random() < close:
+                token = quote
+            else:
+                token = rng.choice(longer if longer and rng.random() < edges else valid)
+            previous, state = state, constraint.advance_state(state, token)
+            constraint.release_state(previous)
+            output += vocabulary[token]
+        constraint.release_state(state)
+        yield output.decode()
+
+
+@pytest.mark.parametrize("name", FORMATS)
+def test_generated_formats_always_parse(name):
+    schema = {"type": "string", "format": name}
+    checker = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+    parse, seen = parser(name), set()
+    for document in random_documents(schema, 250, seed=13):
+        text = json.loads(document)
+        parse(text)
+        checker.validate(text)
+        seen.add(text)
+    assert len(seen) > 100
+
+
+def test_pydantic_models_with_formats_are_accepted():
+    from typing import Annotated, Optional, Union
+
+    from pydantic import BaseModel, Field
+
+    class Booking(BaseModel):
+        id: UUID
+        day: date
+        made: datetime
+        opens: time
+        lasts: timedelta
+        contact: Annotated[EmailStr, Field(max_length=30)]
+        server: IPv4Address
+        backup: Optional[IPv6Address] = None
+        changed: list[Union[date, datetime]] = []
+
+    schema = Booking.model_json_schema()
+    good = ('{"id":"2eb8aa08-aa98-11ea-b4aa-73b441d16380","day":"2024-02-29","made":"2024-02-01T09:30:00.5+01:00",'
+            '"opens":"08:00:00Z","lasts":"PT1H30M","contact":"ann@example.com","server":"10.0.0.7",'
+            '"backup":"2001:db8::7","changed":["2024-02-02","2024-02-03T10:00:00Z"]}')
+    booking = Booking.model_validate_json(good)
+    assert (booking.day, booking.lasts, booking.server) == (date(2024, 2, 29), timedelta(minutes=90), IPv4Address("10.0.0.7"))
+    for document in (good, good.replace('"2001:db8::7"', "null"), booking.model_dump_json()):
+        assert accepts(schema, document, 1)
+        assert accepts(schema, document)
+    for old, new in (("2024-02-29", "2023-02-29"), ("16380", "1638"), (".5+01:00", ""), ("08:00:00Z", "08:00:00"),
+                     ("PT1H30M", "90 minutes"), ("ann@example.com", "ann@example"), ("ann@", "ann.of.a.longer.name@"),
+                     ("10.0.0.7", "10.0.0.700"), ("db8::7", "db8::7::"), ("2024-02-02", "02/02/2024")):
+        assert good.count(old) == 1
+        assert not accepts(schema, good.replace(old, new), 1), new
+    for document in random_documents(schema, 40, seed=17):
+        Booking.model_validate_json(document)
+        Booking.model_validate_json(document, strict=True)
+
+
+def test_unsupported_formats_name_the_supported_ones():
+    from pydantic import UUID4, HttpUrl
+
+    for kind, name in ((HttpUrl, "uri"), (bytes, "binary"), (UUID4, "uuid4")):
+        schema = {"type": "object", "properties": {"x": TypeAdapter(kind).json_schema()}}
+        with pytest.raises(ValueError, match=(
+                rf"\$\.properties\[\"x\"\]: unsupported format '{name}'; supported formats are "
+                "date, time, date-time, duration, email, hostname, ipv4, ipv6, uuid")):
+            _rust.validate_json_schema(json.dumps(schema))
+
+
+@pytest.mark.parametrize("schema,good,bad", [
+    # Zod writes a pattern beside each format. These are z.uuid(), z.email() and z.iso.datetime().
+    ({"format": "uuid", "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}"
+      "|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"},
+     ["2eb8aa08-aa98-11ea-b4aa-73b441d16380", "00000000-0000-0000-0000-000000000000"],
+     ["2eb8aa08-aa98-91ea-b4aa-73b441d16380", "00000000-0000-0000-0000-000000000001"]),
+    ({"format": "email", "pattern": r"^(?:[A-Za-z0-9_'+\-]+\.)*[A-Za-z0-9_'+\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\-]*\.)+[A-Za-z]{2,}$"},
+     ["ann.lee+x@example.com"], ["ann/lee@example.com", "ann@example.c", "ann@example.test", "ann@example-.com"]),
+    ({"format": "date-time", "pattern": r"^(?:(?:\d\d[2468][048]|\d\d[13579][26]|\d\d0[48]|[02468][048]00|[13579][26]00)-02-29"
+      r"|\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|(?:02)-(?:0[1-9]|1\d|2[0-8])))"
+      r"T(?:(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z))$"},
+     ["2024-02-29T10:00:00.25Z"], ["2024-02-29T10:00:00+01:00", "0000-02-29T10:00:00Z", "2024-02-29T10:00:00.1234567891Z"]),
+    ({"format": "date", "pattern": "^20[0-4]"}, ["2049-12-31"], ["1999-12-31", "2050-01-01"]),
+    ({"format": "hostname", "pattern": r"\.example\.com$", "minLength": 14, "maxLength": 15}, ["ab.example.com", "a-b.example.com"],
+     ["a.example.com", "abcd.example.com", "ab.example.org", "-b.example.com"]),
+    ({"format": "ipv4", "minLength": 15}, ["255.255.255.255", "100.100.100.100"], ["100.100.100.10"]),
+])
+def test_formats_combine_with_patterns_and_lengths(schema, good, bad):
+    schema = {"type": "string", **schema}
+    for chunk_size in (None, 1, 2):
+        for text in good:
+            assert accepts(schema, json.dumps(text), chunk_size), text
+        for text in bad:
+            assert not accepts(schema, json.dumps(text), chunk_size), text
+    for text in good:
+        Draft202012Validator(schema).validate(text)
+    for document in random_documents(schema, 60, seed=19):
+        parser(schema["format"])(json.loads(document))
+        Draft202012Validator(schema).validate(json.loads(document))
+
+
+def test_listed_values_only_have_to_follow_the_standard():
+    schema = {"type": "string", "format": "email", "enum": ["root@localhost", "a@b.co", "nobody"]}
+    assert accepts(schema, '"root@localhost"', 1)
+    assert accepts(schema, '"a@b.co"', 1)
+    assert not accepts(schema, '"nobody"', 1)
+    _rust.validate_json_output(json.dumps({"type": "string", "format": "hostname"}), '"xn--bcher-kva.example"')
+    with pytest.raises(ValueError, match="does not satisfy"):
+        _rust.validate_json_output(json.dumps({"type": "string", "format": "hostname"}), '"a_b"')
+
+
 def test_pydantic_unions_of_models_are_accepted():
     from typing import Annotated, Literal, Union
 
@@ -898,6 +1094,8 @@ BRANCHES = [
     ({"anyOf": [A_OR_B, {"type": "string"}]}, {"anyOf": [B_OR_C, {"type": "null"}]}, {}),
     ({"type": ["array", "null"], "items": {"type": ["integer", "null"]}},
      {"type": "array", "items": {"type": "array", "items": {"const": 1}}}),
+    ({"type": "string", "format": "date"}, {"type": "string", "format": "ipv4"},
+     {"type": "string", "format": "hostname", "maxLength": 6}),
 ]
 
 
@@ -963,6 +1161,13 @@ UNTAGGED = {"type": "object", "properties": {"u": {"type": "string"}}}
     ({"type": "string"}, {}, False),
     ({"type": "string", "maxLength": 2}, {"type": "string", "minLength": 3}, True),
     ({"type": "string", "maxLength": 3}, {"type": "string", "minLength": 3}, False),
+    ({"type": "string", "format": "date"}, {"type": "string", "format": "date-time"}, True),
+    ({"type": "string", "format": "hostname"}, {"type": "string", "format": "ipv6"}, True),
+    ({"type": "string", "format": "hostname"}, {"type": "string", "format": "ipv4"}, False),
+    ({"type": "string", "format": "date"}, {"type": "string", "pattern": "^x"}, False),
+    ({"type": "string", "format": "date"}, {"const": "unknown"}, True),
+    # Valid in the format, although it would not be generated for it.
+    ({"type": "string", "format": "email"}, {"const": "root@localhost"}, False),
     ({"enum": ["a", "b"]}, {"enum": ["c"]}, True),
     ({"enum": ["a", "b"]}, {"enum": ["b"]}, False),
     ({"enum": ["a", 1]}, {"type": "string"}, False),

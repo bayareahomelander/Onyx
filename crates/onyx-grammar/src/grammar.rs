@@ -665,6 +665,9 @@ mod tests {
 
     #[test]
     fn cached_scans_match_fresh_scans_at_every_byte() {
+        // Its parser states repeat, but near the format's own limit of 253
+        // characters they allow fewer of them.
+        let longest_host = format!("\"{}a\"", "a.".repeat(126));
         let cases = [
             (
                 r#"{"type":"object","properties":{"title":{"type":"string"},"summary":{"type":"string"}},"required":["title","summary"],"additionalProperties":false}"#,
@@ -677,6 +680,12 @@ mod tests {
                 true,
             ),
             (r#"{"type":"string","pattern":"^a+b?$"}"#, r#""aaab""#, true),
+            (r#"{"type":"string","format":"hostname"}"#, &longest_host, true),
+            (
+                r#"{"type":"object","properties":{"day":{"type":["string","null"],"format":"date"},"at":{"type":"string","format":"time"}}}"#,
+                r#"{"at":"08:30:06Z","day":"2024-02-29"}"#,
+                true,
+            ),
             (r#"{"enum":["red","green",12]}"#, "12", true),
             (
                 r##"{"type":"array","items":{"anyOf":[{"$ref":"#/$defs/note"},{"const":"ab"},{"type":"integer"},{"type":"number"},{"type":"null"}]},"$defs":{"note":{"type":"object","properties":{"text":{"anyOf":[{"type":"string","minLength":2},{"type":"null"}]},"kind":{"const":"n"}},"required":["text"]}}}"##,
