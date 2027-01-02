@@ -878,7 +878,7 @@ def test_formats_are_enforced(name, chunk_size):
     assert not accepts(schema, "0", chunk_size)
 
 
-# Steers random choices towards the edges of the formats.
+# Steers random choices towards the edges of the formats. The escapes at the end should never be among the choices.
 EDGES = ["0000", "0001", "9999", "02-29", "-02-", "-31", "24", ":60", "23:59:59", ".999999999", "+23:59", "z", "Z", "t", "T",
          "P", "PT", "999999", "99999999", "@", ".", "-", "--", "xn--", "local", "localhost", "test", "ARPA", "onion", "invalid",
          "a" * 20, "b" * 60, '"', "[", "::", ":", "ffff", "1.2.3.4", "255", "256", "FFFFFFFF", r"\u0031", r"\u002e"]
@@ -916,6 +916,7 @@ def test_generated_formats_always_parse(name):
     parse, seen = parser(name), set()
     for document in random_documents(schema, 250, seed=13):
         text = json.loads(document)
+        assert "\\u" not in document
         parse(text)
         checker.validate(text)
         seen.add(text)

@@ -99,6 +99,23 @@ def test_plain_characters_are_refused_as_escapes_only_during_generation(characte
         assert json.loads(_rust.validate_json_output(json.dumps(schema), document)) == value
 
 
+@pytest.mark.parametrize("name,text", [
+    ("time", "08:00:00Z"), ("date", "2027-01-01"), ("date-time", "2027-01-01T08:00:00.5+01:00"),
+    ("duration", "P1DT2H"), ("email", "a.b+c/d@example.org"), ("hostname", "db-1.example.org"),
+    ("ipv4", "10.0.0.1"), ("ipv6", "fe80::10.0.0.1"), ("uuid", "2eb8aa08-aa98-11ea-b4aa-73b441d16380"),
+])
+def test_formats_are_written_without_escapes(name, text):
+    # A small model once wrote a time as "08:00\u003a00Z".
+    schema = {"type": "string", "format": name}
+    assert first_refused(schema, json.dumps(text)) is None
+    for position, character in enumerate(text, 1):
+        document = f'"{text[:position - 1]}\\u{ord(character):04x}{text[position:]}"'
+        assert json.loads(document) == text
+        # The backslash is refused, or the "u" in the name of an email, which can hold "\/".
+        assert first_refused(schema, document) in (position, position + (name == "email")), document
+        assert json.loads(_rust.validate_json_output(json.dumps(schema), document)) == text
+
+
 @pytest.mark.parametrize("text,document", [
     ('"\\/\b\f\n\r\t', r'"\"\\\/\b\f\n\r\t"'),
     ('"\\\n', r'"\u0022\u005C\u000a"'),
