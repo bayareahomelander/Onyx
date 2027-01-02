@@ -1,6 +1,7 @@
 //! Pure-Rust grammar constraint engine shared by Onyx backends.
 
 pub mod constraint;
+pub mod formats;
 pub mod grammar;
 pub mod json_engine;
 pub mod regex_engine;
@@ -52,7 +53,7 @@ fn match_json_output(schema: &serde_json::Value, output: &str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::regex_engine::{check_pattern_satisfiable, dfa_builds, StringPattern};
+    use crate::regex_engine::{check_string_satisfiable, dfa_builds, StringPattern};
 
     /// The work's result and the DFAs it determinized on this thread.
     fn counting_builds<T>(work: impl FnOnce() -> T) -> (T, usize) {
@@ -157,9 +158,9 @@ mod tests {
             ("x", Some(0), Some(0)),
         ] {
             let normalized = schema::schema_pattern(pattern).unwrap();
-            let checked = check_pattern_satisfiable(&normalized, min_length, max_length);
+            let checked = check_string_satisfiable(None, &normalized, min_length, max_length);
             let (compiled, builds) = counting_builds(|| {
-                StringPattern::compile(&normalized, min_length, max_length).map(drop)
+                StringPattern::compile(None, &normalized, min_length, max_length).map(drop)
             });
             assert_eq!(compiled, checked, "{pattern} {min_length:?} {max_length:?}");
             assert_eq!(builds, 1, "{pattern}");
@@ -183,6 +184,39 @@ mod tests {
         for reason in ["can never match", "within minLength", "more than maxLength"] {
             let rejected = |verdict: &Result<(), String>| verdict.as_ref().is_err_and(|e| e.contains(reason));
             assert!(verdicts.iter().any(rejected), "{reason}");
+        }
+    }
+
+    #[test]
+    fn formats_are_compiled_once_for_all_schemas() {
+        let schema = r#"{"type":"array","items":{"type":"string","format":"email","maxLength":9}}"#;
+        CompiledGrammar::json_schema(schema).unwrap();
+        let (again, builds) = counting_builds(|| CompiledGrammar::json_schema(schema).map(drop));
+        again.unwrap();
+        assert_eq!(builds, 0);
+        for (output, valid) in [(r#"["a@b.co"]"#, true), (r#"["a@b.co","a@b"]"#, true), (r#"["ab.co"]"#, false)] {
+            let (trusted, builds) = counting_builds(|| validate_json_output_trusted(schema, output));
+            assert_eq!(builds, 0, "{output}");
+            assert_eq!(trusted.is_ok(), valid, "{output}");
+            assert_eq!(trusted, validate_json_output(schema, output), "{output}");
+        }
+    }
+
+    #[test]
+    fn compiled_formats_reject_exactly_as_the_satisfiability_check() {
+        for (rule, accepted) in [
+            (r#""format":"date""#, true),
+            (r#""format":"date","maxLength":9"#, false),
+            (r#""format":"date","minLength":11"#, false),
+            (r#""format":"date","pattern":"^2""#, true),
+            (r#""format":"date","pattern":"^x""#, false),
+            (r#""format":"ipv6","pattern":"^1","maxLength":2"#, false),
+            (r#""format":"ipv6","pattern":"^1","minLength":4,"maxLength":4"#, true),
+        ] {
+            let schema = format!(r#"{{"type":"string",{rule}}}"#);
+            let compiled = CompiledGrammar::json_schema(&schema).err().map(|error| error.to_string());
+            assert_eq!(compiled, validate_json_schema(&schema).err(), "{schema}");
+            assert_eq!(compiled.is_none(), accepted, "{schema}");
         }
     }
 

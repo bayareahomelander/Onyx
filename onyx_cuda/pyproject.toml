@@ -31,6 +31,7 @@ dev = [
     "maturin==1.14.1",
     "pytest==9.1.1",
     "jsonschema>=4.23,<5",
+    "email-validator>=2,<3",
     "onyx-cuda[server]",
 ]
 

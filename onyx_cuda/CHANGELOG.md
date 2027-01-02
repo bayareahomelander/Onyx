@@ -4,6 +4,14 @@
 
 ### Features
 
+- JSON Schemas now accept `format` on strings and enforce it during generation,
+  for `date`, `time`, `date-time`, `duration`, `email`, `hostname`, `ipv4`,
+  `ipv6`, and `uuid`. Pydantic models with `date`, `datetime`, `time`,
+  `timedelta`, `UUID`, `EmailStr`, or IP address fields previously returned
+  HTTP 400, and generated values now parse as those types. A `format` can stand
+  beside a `pattern`, as in schemas made by Zod. Other formats, such as `uri`,
+  still return HTTP 400, now with the supported ones listed. `docs/api.md` lists
+  the rules.
 - Graph-based numerical recovery (`GraphReplayBackend`) now self-qualifies on
   supported FP16 Qwen2 and Qwen3 CUDA targets on both Linux and Windows instead
   of restricting automatic activation to Linux RTX 2080 Ti (`sm_75`) and
@@ -136,6 +144,8 @@
   `Cargo.lock` moved to the repository root. `onyx_cuda/rust` now holds only
   the Python bindings, so build from a full clone: a copy of `onyx_cuda/`
   alone no longer contains the engine.
+- The `dev` extra now includes `email-validator`, which the tests need for
+  Pydantic's `EmailStr`.
 
 ### Validation
 

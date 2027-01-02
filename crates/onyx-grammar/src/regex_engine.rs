@@ -13,7 +13,9 @@ use regex_syntax::hir::{Hir, Look};
 use regex_syntax::utf8::Utf8Sequences;
 
 use crate::constraint::{ConstraintEngine, ConstraintError, ScanKey};
+use crate::formats::Format;
 
+#[derive(Clone)]
 pub struct CompiledDfa {
     pub dfa: dense::DFA<Vec<u32>>,
     pub initial_state: StateID,
@@ -36,8 +38,12 @@ fn dfa_config_with_limit(limit: usize) -> dense::Config {
         .determinize_size_limit(Some(limit))
 }
 
+fn compile_failure(error: impl std::fmt::Display) -> String {
+    format!("Failed to compile regex: {error}")
+}
+
 fn compile_error(error: impl std::fmt::Display) -> ConstraintError {
-    ConstraintError::CompilationError(format!("Failed to compile regex: {error}"))
+    ConstraintError::CompilationError(compile_failure(error))
 }
 
 #[cfg(test)]
@@ -61,34 +67,166 @@ pub fn compile_pattern_dfa(pattern: &str) -> Result<CompiledDfa, String> {
     let dfa = dense::Builder::new()
         .configure(dfa_config())
         .build(pattern)
-        .map_err(|error| format!("Failed to compile regex: {error}"))?;
+        .map_err(compile_failure)?;
+    CompiledDfa::from_dfa(dfa)
+}
 
-    let start_config = StartConfig::new().anchored(Anchored::Yes);
-    let initial_state = dfa
-        .start_state(&start_config)
-        .map_err(|error| format!("Failed to get start state: {error}"))?;
+impl CompiledDfa {
+    fn from_dfa(dfa: dense::DFA<Vec<u32>>) -> Result<Self, String> {
+        let start_config = StartConfig::new().anchored(Anchored::Yes);
+        let initial_state = dfa
+            .start_state(&start_config)
+            .map_err(|error| format!("Failed to get start state: {error}"))?;
+        Ok(Self { dfa, initial_state })
+    }
 
-    Ok(CompiledDfa { dfa, initial_state })
+    /// Whether the input may end in this state.
+    fn accepts(&self, state: StateID) -> bool {
+        self.dfa.is_match_state(self.dfa.next_eoi_state(state))
+    }
+
+    /// The state after this byte, unless no match is reachable from there.
+    fn step(&self, live: &[bool], state: StateID, byte: u8) -> Option<StateID> {
+        let next = self.dfa.next_state(state, byte);
+        let slot = next.as_usize() >> self.dfa.stride2();
+        live.get(slot).copied().unwrap_or(false).then_some(next)
+    }
+}
+
+/// Pairs of states `restrict` may visit. A large client pattern could otherwise
+/// multiply with a format's DFA without bound.
+const MAX_RESTRICTED_STATES: usize = 1 << 16;
+
+/// A DFA for the inputs that `left` matches and `right` either also matches or,
+/// if not `matching`, does not match.
+pub fn restrict(
+    left: &CompiledDfa,
+    right: &CompiledDfa,
+    matching: bool,
+) -> Result<CompiledDfa, String> {
+    // Bytes that neither DFA tells apart lead to the same states.
+    let classes = |byte| (left.dfa.byte_classes().get(byte), right.dfa.byte_classes().get(byte));
+    let mut ranges: Vec<(u8, u8)> = Vec::new();
+    for byte in 0..=u8::MAX {
+        match ranges.last_mut() {
+            Some((_, end)) if classes(*end) == classes(byte) => *end = byte,
+            _ => ranges.push((byte, byte)),
+        }
+    }
+
+    // Follow both at once. `right` has no state once it can no longer match.
+    let left_live = live_states(&left.dfa, left.initial_state);
+    let right_live = live_states(&right.dfa, right.initial_state);
+    let mut pairs = vec![(left.initial_state, Some(right.initial_state))];
+    let mut indices = HashMap::from([(pairs[0], 0)]);
+    let mut steps: Vec<Vec<(u8, u8, usize)>> = Vec::new();
+    while let Some(&(left_state, right_state)) = pairs.get(steps.len()) {
+        let mut from_pair = Vec::new();
+        for &(start, end) in &ranges {
+            let Some(left_next) = left.step(&left_live, left_state, start) else {
+                continue;
+            };
+            let right_next = right_state.and_then(|state| right.step(&right_live, state, start));
+            if matching && right_next.is_none() {
+                continue;
+            }
+            let pair = (left_next, right_next);
+            let next = *indices.entry(pair).or_insert_with(|| {
+                pairs.push(pair);
+                pairs.len() - 1
+            });
+            from_pair.push((start, end, next));
+        }
+        steps.push(from_pair);
+        if pairs.len() > MAX_RESTRICTED_STATES {
+            return Err("pattern is too complex to combine with a format".to_string());
+        }
+    }
+
+    let accepted: Vec<bool> = pairs
+        .iter()
+        .map(|&(left_state, right_state)| {
+            left.accepts(left_state)
+                && right_state.is_some_and(|state| right.accepts(state)) == matching
+        })
+        .collect();
+    let nfa = nfa_from_steps(&steps, &accepted).map_err(compile_failure)?;
+    count_dfa_build();
+    let dfa = dense::Builder::new()
+        .configure(dfa_config())
+        .build_from_nfa(&nfa)
+        .map_err(compile_failure)?;
+    CompiledDfa::from_dfa(dfa)
+}
+
+/// An automaton that starts in state 0 and takes these steps on byte ranges. It
+/// has one successor for each byte, so determinizing it adds no states.
+fn nfa_from_steps(
+    steps: &[Vec<(u8, u8, usize)>],
+    accepted: &[bool],
+) -> Result<thompson::NFA, thompson::BuildError> {
+    let mut nfa = thompson::Builder::new();
+    nfa.start_pattern()?;
+    let matched = nfa.add_match()?;
+    let at_end = nfa.add_look(matched, regex_automata::util::look::Look::End)?;
+    let states = steps
+        .iter()
+        .map(|_| nfa.add_union(Vec::new()))
+        .collect::<Result<Vec<_>, _>>()?;
+    for ((steps, &accepted), &state) in steps.iter().zip(accepted).zip(&states) {
+        let transitions = steps
+            .iter()
+            .map(|&(start, end, next)| thompson::Transition { start, end, next: states[next] })
+            .collect();
+        let transitions = nfa.add_sparse(transitions)?;
+        nfa.patch(state, transitions)?;
+        if accepted {
+            nfa.patch(state, at_end)?;
+        }
+    }
+    nfa.finish_pattern(states[0])?;
+    nfa.build(states[0], states[0])
 }
 
 /// JSON Schema patterns search: a match may occur anywhere in the string.
-fn schema_pattern_search(normalized: &str) -> String {
+pub fn schema_pattern_search(normalized: &str) -> String {
     format!("(?s:.*(?:{normalized}).*)")
 }
 
-/// Reject a normalized schema pattern that no string satisfies within
-/// minLength and maxLength, so generation never opens a string it can never
-/// close. `StringPattern::compile` gives the same verdict and keeps the DFA;
-/// this check builds completion tables only when the lengths need them.
-pub fn check_pattern_satisfiable(
+/// A DFA for the strings that have the format, if any, and a match for the
+/// normalized schema pattern. Also what to call these in errors.
+fn compile_string(
+    format: Option<&Format>,
+    normalized: &str,
+) -> Result<(CompiledDfa, String), String> {
+    let pattern = || compile_pattern_dfa(&schema_pattern_search(normalized));
+    Ok(match format {
+        None => (pattern()?, "pattern".to_string()),
+        // Every string matches an empty pattern.
+        Some(format) if normalized.is_empty() => {
+            (format.generated().clone(), format!("format '{}'", format.name))
+        }
+        Some(format) => (
+            restrict(format.generated(), &pattern()?, true)?,
+            format!("pattern with format '{}'", format.name),
+        ),
+    })
+}
+
+/// Reject a format and normalized schema pattern that no string satisfies
+/// within minLength and maxLength, so generation never opens a string it can
+/// never close. `StringPattern::compile` gives the same verdict and keeps the
+/// DFA; this check builds completion tables only when the lengths need them.
+pub fn check_string_satisfiable(
+    format: Option<&Format>,
     normalized: &str,
     min_length: Option<usize>,
     max_length: Option<usize>,
 ) -> Result<(), String> {
-    let compiled = compile_pattern_dfa(&schema_pattern_search(normalized))?;
-    let bytes = shortest_match(&compiled)?;
+    let (compiled, name) = compile_string(format, normalized)?;
+    let bytes = shortest_match(&compiled, &name)?;
     if min_length.is_some_and(|minimum| minimum > 0) {
-        return StringPattern::from_compiled(compiled, min_length, max_length).check_min_length();
+        return StringPattern::from_compiled(compiled, min_length, max_length).check_min_length(&name);
     }
     // Characters never outnumber bytes, so the cheap byte search usually decides.
     let Some(maximum) = max_length.filter(|&maximum| bytes > maximum) else {
@@ -96,20 +234,20 @@ pub fn check_pattern_satisfiable(
     };
     let graph = CharacterGraph::new(&compiled.dfa, compiled.initial_state);
     // Index 0 is the initial state.
-    check_max_length(completion_lengths(&compiled.dfa, &graph)[0], maximum)
+    check_max_length(completion_lengths(&compiled.dfa, &graph)[0], maximum, &name)
 }
 
 /// Bytes in the shortest matching input, or why there is none.
-fn shortest_match(compiled: &CompiledDfa) -> Result<usize, String> {
+fn shortest_match(compiled: &CompiledDfa, name: &str) -> Result<usize, String> {
     shortest_match_bytes(&compiled.dfa, compiled.initial_state)
-        .ok_or_else(|| "pattern can never match".to_string())
+        .ok_or_else(|| format!("{name} can never match"))
 }
 
 /// `characters` is the fewest characters a match needs; usize::MAX when unknown.
-fn check_max_length(characters: usize, maximum: usize) -> Result<(), String> {
+fn check_max_length(characters: usize, maximum: usize, name: &str) -> Result<(), String> {
     if characters != usize::MAX && characters > maximum {
         return Err(format!(
-            "pattern needs at least {characters} characters, more than maxLength"
+            "{name} needs at least {characters} characters, more than maxLength"
         ));
     }
     Ok(())
@@ -117,7 +255,10 @@ fn check_max_length(characters: usize, maximum: usize) -> Result<(), String> {
 
 /// Bytes in the shortest input that reaches a match at the end of input, by
 /// breadth-first search over byte classes; None when no match is reachable.
-fn shortest_match_bytes(dfa: &dense::DFA<Vec<u32>>, initial: StateID) -> Option<usize> {
+pub(crate) fn shortest_match_bytes(
+    dfa: &dense::DFA<Vec<u32>>,
+    initial: StateID,
+) -> Option<usize> {
     let mut seen = HashSet::from([initial]);
     let mut layer = vec![initial];
     let mut length = 0;
@@ -143,8 +284,8 @@ fn shortest_match_bytes(dfa: &dense::DFA<Vec<u32>>, initial: StateID) -> Option<
     None
 }
 
-/// Shared JSON string pattern with its schema's length limits, and the
-/// character distances that decide whether a string can still close.
+/// Shared JSON string pattern or format with its schema's length limits, and
+/// the character distances that decide whether a string can still close.
 #[derive(Debug)]
 pub struct StringPattern {
     pub dfa: dense::DFA<Vec<u32>>,
@@ -162,35 +303,37 @@ pub struct StringPattern {
 }
 
 impl StringPattern {
-    /// Compile a normalized schema pattern with one DFA construction, rejecting
-    /// it exactly as `check_pattern_satisfiable` would.
+    /// Compile a format, if any, with a normalized schema pattern, rejecting
+    /// them exactly as `check_string_satisfiable` would. A pattern alone takes
+    /// one DFA construction.
     pub fn compile(
+        format: Option<&Format>,
         normalized: &str,
         min_length: Option<usize>,
         max_length: Option<usize>,
     ) -> Result<Self, String> {
-        let compiled = compile_pattern_dfa(&schema_pattern_search(normalized))?;
-        let bytes = shortest_match(&compiled)?;
+        let (compiled, name) = compile_string(format, normalized)?;
+        let bytes = shortest_match(&compiled, &name)?;
         let pattern = Self::from_compiled(compiled, min_length, max_length);
         if min_length.is_some_and(|minimum| minimum > 0) {
-            pattern.check_min_length()?;
+            pattern.check_min_length(&name)?;
         } else if let Some(maximum) = max_length.filter(|&maximum| bytes > maximum) {
             let characters = pattern
                 .indices
                 .get(&pattern.initial_state)
                 .map_or(usize::MAX, |&index| pattern.remaining[index]);
-            check_max_length(characters, maximum)?;
+            check_max_length(characters, maximum, &name)?;
         }
         Ok(pattern)
     }
 
     /// Matching lengths can have gaps, such as 1 and 4 for `^(A|BBBB)$`, so
     /// with a minimum only the per-count rows decide.
-    fn check_min_length(&self) -> Result<(), String> {
+    fn check_min_length(&self, name: &str) -> Result<(), String> {
         if self.can_finish(self.initial_state, 0) {
             Ok(())
         } else {
-            Err("pattern cannot match a string within minLength and maxLength".to_string())
+            Err(format!("{name} cannot match a string within minLength and maxLength"))
         }
     }
 
@@ -662,6 +805,54 @@ mod tests {
         let error = build("(a|b)*a(a|b){24}").unwrap_err().to_string();
         assert!(error.contains("size limit"), "{error}");
         assert!(build("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{12}").is_ok());
+    }
+
+    #[test]
+    fn test_restricted_dfas_match_exactly_what_both_patterns_decide() {
+        // Every text of up to five of these characters; `c` stands for any other.
+        let mut texts = vec![String::new()];
+        let mut start = 0;
+        for _ in 0..5 {
+            let end = texts.len();
+            for index in start..end {
+                texts.extend(["a", "b", "c", "é"].map(|last| format!("{}{last}", texts[index])));
+            }
+            start = end;
+        }
+        let sides = ["^a", "b$", "^(ab|b)*$", "aé|éb", "^[^é]{2,4}$", "^.?a.?$", "", "^(a|ab)(b|é)?$", "a$b"]
+            .map(|pattern| {
+                let regex = regex::Regex::new(pattern).unwrap();
+                let found: Vec<bool> = texts.iter().map(|text| regex.is_match(text)).collect();
+                (pattern, compile_pattern_dfa(&schema_pattern_search(pattern)).unwrap(), found)
+            });
+        for (left, left_dfa, left_found) in &sides {
+            for (right, right_dfa, right_found) in &sides {
+                for matching in [true, false] {
+                    let restricted = restrict(left_dfa, right_dfa, matching).unwrap();
+                    let mut shortest = None;
+                    for (index, text) in texts.iter().enumerate() {
+                        let state = text.bytes().fold(restricted.initial_state, |state, byte| {
+                            restricted.dfa.next_state(state, byte)
+                        });
+                        let expected = left_found[index] && right_found[index] == matching;
+                        assert_eq!(restricted.accepts(state), expected, "{left} {right} {matching} {text}");
+                        if expected {
+                            shortest = Some(shortest.unwrap_or(usize::MAX).min(text.len()));
+                        }
+                    }
+                    let found = shortest_match_bytes(&restricted.dfa, restricted.initial_state);
+                    assert_eq!(found, shortest, "{left} {right} {matching}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_restricting_by_a_large_pattern_is_limited() {
+        let hostname = Format::named("hostname").unwrap().generated();
+        let large = compile_pattern_dfa(&schema_pattern_search("^(a|b)*a(a|b){12}$")).unwrap();
+        let error = restrict(hostname, &large, true).err().expect("too many states");
+        assert!(error.contains("too complex to combine with a format"), "{error}");
     }
 
     #[test]
