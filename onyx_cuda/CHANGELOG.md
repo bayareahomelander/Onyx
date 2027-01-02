@@ -51,6 +51,17 @@
   person." and a schema with a name and an age, 18 of 18 runs now finish with
   valid JSON, up from 2. The JSON cases of the 48-case benchmark give the same
   output as before.
+- JSON Schema output no longer writes plain characters as `\u` escapes. JSON
+  allows an escape for any character, so where the schema forced a letter that the
+  model did not want, it could write the key `lines` as `"line\u0073"`. It then
+  often went on that way through later keys and strings, at five tokens a letter
+  and sometimes until `max_tokens`. Generation now refuses `\u` escapes of
+  printable ASCII characters, except for `"` and `\`. Other escapes are still
+  allowed, and finished output is still checked as ordinary JSON. In 130 requests
+  that tempt `Qwen2.5-1.5B-Instruct` to stray from the schema, replies with such
+  escapes went from 43 to none. All 130 now finish, up from 127, and together they
+  use 27% fewer tokens. The JSON cases of the 48-case benchmark give the same
+  output as before.
 - A schema `pattern` may now use `(` and `?` inside a character class, as in
   `[(?]`, where they are ordinary characters. Such patterns previously returned
   HTTP 400 as unsupported groups.

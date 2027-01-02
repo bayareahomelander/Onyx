@@ -321,6 +321,28 @@ mod tests {
     }
 
     #[test]
+    fn formats_are_written_without_unicode_escapes() {
+        // Every character of a generated format is one that stands for itself.
+        let mut vocabulary: Vec<Vec<u8>> = (0..=u8::MAX).map(|byte| vec![byte]).collect();
+        let escape = vocabulary.len();
+        vocabulary.push(b"\\u".to_vec());
+        for (name, generated, ..) in EXAMPLES {
+            let schema = json!({"type": "string", "format": name}).to_string();
+            for text in generated {
+                let mut engine = JsonEngine::new(vocabulary.clone(), &schema).unwrap();
+                for byte in format!("\"{text}").bytes() {
+                    engine.advance(byte.into()).unwrap();
+                    assert!(!engine.get_valid_tokens().contains(&escape), "{name} {text:?}");
+                }
+                // Finished output can hold them all the same.
+                let escaped: String = text.chars().map(|c| format!("\\u{:04x}", c as u32)).collect();
+                let document = format!("\"{escaped}\"");
+                assert!(crate::validate_json_output(&schema, &document).is_ok(), "{name} {text:?}");
+            }
+        }
+    }
+
+    #[test]
     fn every_day_exists() {
         let format = Format::named("date").unwrap();
         for year in [1, 4, 100, 400, 1600, 1700, 1900, 1996, 2000, 2023, 2024, 2100, 9999] {

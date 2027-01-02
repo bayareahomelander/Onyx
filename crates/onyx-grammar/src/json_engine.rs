@@ -41,6 +41,20 @@ enum StringStep {
     End,
 }
 
+/// The characters a `\u` escape may encode, as ranges of scalars: those a string
+/// cannot hold as they are, and all beyond printable ASCII. A surrogate pair
+/// encodes the ones above U+FFFF.
+///
+/// JSON allows escapes for plain characters too, such as `\u0061` for `a`. Where
+/// the schema forces a character, that is the only other way to go on, so a model
+/// that wanted another one can take it, and then often keeps writing that way.
+const ESCAPABLE: [(u32, u32); 5] =
+    [(0, 0x1f), (0x22, 0x22), (0x5c, 0x5c), (0x7f, 0xd7ff), (0xe000, 0x10ffff)];
+
+fn is_escapable(character: char) -> bool {
+    ESCAPABLE.iter().any(|&(low, high)| (low..=high).contains(&(character as u32)))
+}
+
 #[derive(Debug, Clone)]
 pub struct StringState {
     pending: Vec<u8>,
@@ -142,7 +156,7 @@ impl StringState {
                         if (0xd800..=0xdbff).contains(&first) {
                             return Some(StringStep::Pending);
                         }
-                        char::from_u32(first as u32)?
+                        char::from_u32(first as u32).filter(|&character| is_escapable(character))?
                     } else {
                         let second = u16::from_str_radix(
                             std::str::from_utf8(&self.pending[8..12]).ok()?,
@@ -195,6 +209,9 @@ impl StringState {
         {
             return true;
         }
+        if !is_escapable(character) {
+            return false;
+        }
         let mut utf16 = [0; 2];
         let escaped: String = character
             .encode_utf16(&mut utf16)
@@ -227,8 +244,9 @@ impl StringState {
     }
 
     /// Scalar ranges still encodable by this unfinished JSON character; empty
-    /// when it can encode none, such as a lone low surrogate. The pattern
-    /// consumes decoded Unicode, so escape bytes do not spend length.
+    /// when it can encode none, such as a lone low surrogate or an escape that
+    /// only plain characters could finish. The pattern consumes decoded Unicode,
+    /// so escape bytes do not spend length.
     fn pending_character_ranges(&self) -> Vec<(u32, u32)> {
         fn hex_range(digits: &[u8]) -> (u32, u32) {
             let prefix = digits.iter().fold(0, |value, &byte| {
@@ -253,13 +271,15 @@ impl StringState {
             let low = prefix << bits;
             return vec![(low.max(minimum), (low | ((1 << bits) - 1)).min(0x10ffff))];
         }
-        // A lone backslash can still begin a Unicode escape for any scalar.
-        if self.pending.len() <= 2 {
-            return vec![(0, 0x10ffff)];
+        // A lone backslash can begin any escape, including `\/`, the only one of a
+        // plain character.
+        if self.pending.len() == 1 {
+            return [&ESCAPABLE[..], &[(0x2f, 0x2f)]].concat();
         }
         if self.pending.len() < 6 {
             let (low, high) = hex_range(&self.pending[2..]);
-            let mut ranges = vec![(low, high.min(0xd7ff)), (low.max(0xe000), high)];
+            let mut ranges =
+                ESCAPABLE.map(|(first, last)| (low.max(first), high.min(last))).to_vec();
             let (first, last) = (low.max(0xd800), high.min(0xdbff));
             if first <= last {
                 ranges.push((
@@ -2528,15 +2548,16 @@ mod tests {
             (r"^\t\r$", r#""\t\r""#),
             ("^\x08\\f$", r#""\b\f""#),
             (r#"^"\\/$"#, r#""\"\\\/""#),
-            ("^A$", r#""\u0041""#),
+            (r#"^"\\$"#, r#""\u0022\u005C""#),
+            ("^\x01\x7f$", r#""\u0001\u007F""#),
             ("^é$", r#""\u00E9""#),
             ("^🚀$", r#""\uD83D\uDE80""#),
         ] {
             assert!(accepts_complete(&schema(pattern), doc), "{pattern} {doc}");
         }
         // the escaped byte itself is not the character.
-        assert_eq!(rejected_at(&schema("^n$"), r#""\n""#), Some(2));
-        assert_eq!(rejected_at(&schema("^u0041$"), r#""\u0041""#), Some(5));
+        assert_eq!(rejected_at(&schema(r"^[n\t]$"), r#""\n""#), Some(2));
+        assert_eq!(rejected_at(&schema(r"^(u00e9|\t)$"), r#""\u00e9""#), Some(5));
     }
 
     #[test]
@@ -2544,9 +2565,13 @@ mod tests {
         // a partial escape or UTF-8 sequence is allowed only if some
         // character it can still become keeps a match reachable.
         for (pattern, token, expected) in [
-            ("^AB", &br"\"[..], true),
-            ("^AB", br"\u004", true),
-            ("^AB", br"\u005", false),
+            // A plain character has no escape, except for `\/`.
+            ("^AB", &br"\"[..], false),
+            ("^/", br"\", true),
+            ("^/", br"\u", false),
+            ("^\"", br"\u002", true),
+            ("^[#-~]", br"\u005", true),
+            ("^[#-~]", br"\u002", false),
             ("^AB", b"\xc3", false),
             ("^é", b"\xc3", true),
             ("^é", b"\xc2", false),
@@ -2605,13 +2630,14 @@ mod tests {
     fn test_key_escapes_decode_to_the_characters_they_encode() {
         for (key, doc) in [
             ("name", r#"{"name":1}"#),
-            ("name", r#"{"\u006Eame":1}"#),
+            ("a\u{1}\u{7f}", r#"{"a\u0001\u007F":1}"#),
             ("é", r#"{"é":1}"#),
             ("é", r#"{"\u00e9":1}"#),
             ("🚀", r#"{"🚀":1}"#),
             ("🚀", r#"{"\uD83D\uDE80":1}"#),
             ("a/b", r#"{"a\/b":1}"#),
             ("a\"b", r#"{"a\"b":1}"#),
+            ("a\"b", r#"{"a\u0022b":1}"#),
             ("a\nb", r#"{"a\nb":1}"#),
         ] {
             assert!(accepts_complete(&keyed_schema(key), doc), "{key:?} {doc}");
@@ -2622,8 +2648,9 @@ mod tests {
     fn test_key_prefixes_must_still_spell_an_allowed_key() {
         for (key, doc, offset) in [
             // "\n" is a newline, not the "n" of "name".
-            ("name", &br#"{"\name":1}"#[..], 3),
-            ("name", br#"{"\q"#, 3),
+            ("\tname", &br#"{"\name":1}"#[..], 3),
+            ("\tname", br#"{"\q"#, 3),
+            ("name", br#"{"\"#, 2),
             ("name", br#"{"name\"#, 6),
             // a UTF-8 lead byte is allowed only if it starts the next character.
             ("é", b"{\"\xc2", 2),
@@ -2638,8 +2665,96 @@ mod tests {
         }
         // an escaped key is used once decoded, so it cannot repeat raw.
         let schema =
-            r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}"#;
-        assert_eq!(rejected_at(schema, r#"{"\u0061":1,"a"#), Some(13));
+            r#"{"type":"object","properties":{"é":{"type":"integer"},"b":{"type":"integer"}}}"#;
+        assert_eq!(rejected_at(schema, r#"{"\u00e9":1,"é"#), Some(13));
+    }
+
+    #[test]
+    fn test_plain_characters_are_written_directly() {
+        for character in ' '..='~' {
+            let plain = !matches!(character, '"' | '\\');
+            let quoted = serde_json::json!(format!("a{character}b")).to_string();
+            let escaped = format!("\"a\\u{:04x}b\"", character as u32);
+            // "a", this character and "b", in each kind of string a schema can ask for.
+            for (string, listed) in [
+                (serde_json::json!({"type": "string"}), false),
+                (serde_json::json!({"type": "string", "minLength": 3, "maxLength": 3}), false),
+                (serde_json::json!({"type": "string", "pattern": "^a[ -~]b$"}), false),
+                (serde_json::json!({"type": "string", "pattern": "b$", "maxLength": 3}), false),
+                (serde_json::json!({"const": format!("a{character}b")}), true),
+                (serde_json::json!({"enum": [format!("a{character}b"), "a"]}), true),
+            ] {
+                let schema = string.to_string();
+                assert!(accepts_complete(&schema, &quoted), "{schema} {quoted}");
+                // A listed value is only ever written one way.
+                let accepted = accepts_complete(&schema, &escaped);
+                assert_eq!(accepted, !plain && !listed, "{schema} {escaped}");
+                // Finished output, which anything may have written, can hold any escape.
+                assert!(crate::validate_json_output(&schema, &escaped).is_ok(), "{schema} {escaped}");
+            }
+            let schema = keyed_schema(&format!("a{character}b"));
+            assert!(accepts_complete(&schema, format!("{{{quoted}:1}}")), "{quoted}");
+            let document = format!("{{{escaped}:1}}");
+            // In a key, the escape is refused as soon as it can only be this character.
+            let refused = plain.then_some(if character == '/' { 4 } else { 3 });
+            assert_eq!(rejected_at(&schema, &document), refused, "{escaped}");
+            assert!(crate::validate_json_output(&schema, &document).is_ok(), "{escaped}");
+        }
+    }
+
+    #[test]
+    fn test_escapes_are_refused_once_no_character_that_needs_one_is_left() {
+        // Every `\u` escape of one UTF-16 unit and every beginning of one, each
+        // with the units it can still become.
+        let mut tokens = vec![Vec::new()];
+        let mut units = vec![0..0];
+        for digits in 0..=4 {
+            let rest = 4 * (4 - digits);
+            for value in 0..1usize << (4 * digits) {
+                for text in [format!("{value:0digits$x}"), format!("{value:0digits$X}")] {
+                    let text = if digits == 0 { "" } else { &text };
+                    tokens.push(format!("\\u{text}").into_bytes());
+                    units.push(value << rest..(value + 1) << rest);
+                }
+            }
+        }
+        // A pair of surrogates encodes one character, and the first half comes first.
+        fn low(unit: usize) -> bool {
+            (0xdc00..=0xdfff).contains(&unit)
+        }
+        fn needed(unit: usize) -> bool {
+            matches!(unit, 0..=0x1f | 0x22 | 0x5c | 0x7f..) && !low(unit)
+        }
+        let keys = serde_json::json!({"type": "object", "properties": {
+            "name": {}, "\u{1}": {}, "\"": {}, "é": {}, "🚀": {}}});
+        let text = |schema: &str| format!(r#"{{"type":"string",{schema}}}"#);
+        let cases: [(String, &str, fn(usize) -> bool); 12] = [
+            (r#"{"type":"string"}"#.into(), "\"", needed),
+            (text(r#""minLength":2,"maxLength":2"#), "\"a", needed),
+            (text(r#""minLength":2,"maxLength":2"#), "\"ab", |_| false),
+            (text(r#""pattern":"^[a-z]""#), "\"", |_| false),
+            (text(r#""pattern":"^[ -~]""#), "\"", |unit| matches!(unit, 0x22 | 0x5c)),
+            (text(r#""pattern":"^[^é]""#), "\"", |unit| needed(unit) && unit != 0xe9),
+            (text(r#""pattern":"a.é$""#), "\"", needed),
+            // Only the line break leaves a match that is neither too short nor too long.
+            (text(r#""pattern":"^(é|\n{3}|\"{5})$","minLength":2,"maxLength":4"#), "\"", |unit| unit == 0xa),
+            (text(r#""pattern":"é$","maxLength":2"#), "\"a", |unit| unit == 0xe9),
+            (keys.to_string(), "{\"", |unit| matches!(unit, 0x1 | 0x22 | 0xe9 | 0xd83d)),
+            (r#"{"type":"string"}"#.into(), "\"\\ud83d", low),
+            (keys.to_string(), "{\"\\ud83d", |unit| unit == 0xde80),
+        ];
+        for (schema, prefix, allowed) in cases {
+            tokens[0] = prefix.into();
+            let mut engine = JsonEngine::new(tokens.clone(), &schema).unwrap();
+            engine.advance(0).unwrap();
+            let mut valid = vec![false; tokens.len()];
+            engine.get_valid_tokens().into_iter().for_each(|token| valid[token] = true);
+            // A few wrong tokens are enough to tell; there could be thousands.
+            let wrong = (1..tokens.len())
+                .filter(|&token| valid[token] != units[token].clone().any(allowed))
+                .map(|token| String::from_utf8_lossy(&tokens[token]));
+            assert_eq!(wrong.take(5).collect::<Vec<_>>(), [""; 0], "{schema} {prefix}");
+        }
     }
 
     #[test]
