@@ -16,7 +16,8 @@ from onyx_cuda import _rust
     ("c傀", b'{"c', b'\xe5\x82', True),
     ("content", b'{"c', b'\xc2', False),
     ("content", b'{"c', b'\\u4', False),
-    ("content", b'{"c', b'\\u00', True),
+    ("content", b'{"c', b'\\u00', False),  # "o" is written as it is
+    ('c"', b'{"c', b'\\u00', True),
     ("content", b'{"content', b'\\', False),
     ("content", b'{"content', b'\xe5', False),
     ("cé", b'{"c', b'\xc3', True),
@@ -68,7 +69,8 @@ def accepts(schema, document, chunk_size=None):
     ("AB", 3, b'"', b'X', True),
     ("AB", 3, b'"X', b'X', False),
     ("AB", 2, b'"', b'\\u005', False),
-    ("AB", 2, b'"', b'\\u004', True),
+    ("AB", 2, b'"', b'\\u004', False),  # only plain characters, which are not escaped
+    ('"B', 2, b'"', b'\\u002', True),
     ("AB", 2, b'"', b'\xc2', False),
     ("éB", 2, b'"', b'\xc3', True),
     ("éB", 2, b'"', b'\xc2', False),
@@ -224,18 +226,18 @@ def test_min_length_pattern_prefixes_match_independent_completion_oracle(pattern
 
 
 @pytest.mark.parametrize("schema", [
-    {"type": "object", "properties": {"value": {"type": "string", "pattern": "^(A|BB)$", "minLength": 2}},
+    {"type": "object", "properties": {"value": {"type": "string", "pattern": "^(é|üü)$", "minLength": 2}},
      "required": ["value"]},
-    {"type": "array", "items": {"type": "string", "pattern": "^(A|BB)$", "minLength": 2}},
+    {"type": "array", "items": {"type": "string", "pattern": "^(é|üü)$", "minLength": 2}},
 ])
 def test_nested_min_length_patterns_reject_short_branches(schema):
     prefix = b'{"value":"' if schema["type"] == "object" else b'["'
-    constraint = _rust.GrammarConstraint([prefix, b'A', b'B', b'\\u0041', b'\\u004'])
+    constraint = _rust.GrammarConstraint([prefix, "é".encode(), "ü".encode(), b'\\u00e9', b'\\u00f'])
     constraint.compile_json_schema(json.dumps(schema))
     initial = constraint.init_state()
     state = constraint.advance_state(initial, 0)
     try:
-        # "\u004" can still finish as B (B); "A" is a complete A.
+        # "\u00f" can still finish as ü; "é" is complete, and too short.
         assert constraint.get_valid_token_ids(state) == [2, 4]
     finally:
         constraint.release_states([initial, state])
@@ -272,7 +274,8 @@ def test_nested_patterns_reject_dead_end_tokens(schema, prefix):
 
 @pytest.mark.parametrize("chunk_size", [None, 1, 2])
 @pytest.mark.parametrize("key,document", [
-    ("content", r'{"c\u006Fntent":1}'),
+    ("content", '{"content":1}'),
+    ('c"', r'{"c\u0022":1}'),
     ("cé", '{"cé":1}'),
     ("cé", r'{"c\u00E9":1}'),
     ("c🚀", '{"c🚀":1}'),

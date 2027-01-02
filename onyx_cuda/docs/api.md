@@ -73,6 +73,13 @@ object or list they are in. That leaves room for a line break and up to four
 spaces of indentation per level. JSON itself sets no limit, and a model could
 otherwise repeat blank space until `max_tokens`.
 
+Keys and strings in a generated document hold printable ASCII characters as they
+are, never as `\u` escapes: `"name"`, not `"\u006eame"`. The exceptions are `"` and
+`\`, which JSON requires to be escaped. JSON allows an escape for any character, and
+a model could otherwise switch to them wherever the schema forces a letter, at
+several tokens each. Line breaks, other control characters, and non-ASCII characters
+can still be escaped, and `/` can be written as `\/`.
+
 Generated objects contain only declared properties, however
 `additionalProperties` is set. A schema `pattern` matches anywhere in the
 string, as JSON Schema specifies, while a `regex` constraint must match the
